@@ -4,6 +4,7 @@ x-python: &python
   pull_policy: never
   restart: unless-stopped
 x-models: &models
+  ACTIVITY_DB: /activity/events.sqlite3
   MODEL_API_KEY: ${MODEL_API_KEY:-}
   MODEL_BASE_URL: ${MODEL_BASE_URL:-https://openrouter.ai/api/v1}
   WRITER_MODEL: ${WRITER_MODEL:-}
@@ -14,12 +15,14 @@ services:
     build: .
     environment:
       <<: *models
+      SECOND_REVIEWER_MODEL: ${SECOND_REVIEWER_MODEL:-}
       ESTIMATOR_URL: http://estimator:8001
       LAB_DB: /data/runs.sqlite3
     ports:
       - "127.0.0.1:${LAB_PORT:-8765}:8000"
     volumes:
       - reports:/data
+      - activity:/activity
     depends_on:
       estimator:
         condition: service_healthy
@@ -35,6 +38,8 @@ services:
     environment:
       <<: *models
       QDRANT_URL: http://qdrant:6333
+    volumes:
+      - activity:/activity
     depends_on:
       - qdrant
     healthcheck:
@@ -51,3 +56,4 @@ services:
 volumes:
   reports:
   analogs:
+  activity:

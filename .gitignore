@@ -3,3 +3,6 @@
 __pycache__/
 *.sqlite3*
 .pytest_cache/
+dist/
+build/
+.ruff_cache/

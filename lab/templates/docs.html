@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Документация API · Agent Evals Lab</title>
+  <style>
+    body { margin: 0; height: 100dvh; display: flex; flex-direction: column; font: 16px system-ui, sans-serif; }
+    nav { background: #101816; padding: 8px 4%; }
+    nav a { display: inline-block; padding: 8px 12px; border: 1px solid #52665b; border-radius: 6px; color: #a4edaa; text-decoration: none; }
+    nav a:hover, nav a:focus-visible { background: #263b30; text-decoration: underline; }
+    iframe { border: 0; width: 100%; flex: 1; min-height: 0; }
+  </style>
+</head>
+<body>
+  <nav aria-label="Навигация"><a id="return-to-lab" href="/">← Назад в лабораторию</a></nav>
+  <iframe title="Документация API Swagger UI" src="/docs/swagger"></iframe>
+  <script>
+    const link = document.getElementById('return-to-lab');
+    if (document.referrer) {
+      const source = new URL(document.referrer);
+      if (source.origin === location.origin && (source.pathname === '/' || source.pathname.startsWith('/runs/'))) {
+        link.href = source.href;
+      }
+    }
+  </script>
+</body>
+</html>

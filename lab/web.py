@@ -1,17 +1,19 @@
+import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
+from fastapi.responses import PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from . import storage
+from . import activity, storage
 from .compare import compare
 from .domain import BASE, CHANGE, Mode, Policy, demo_keys
 from .evaluation import evaluate
@@ -19,8 +21,22 @@ from .flow import workflow
 from .models import ready
 from .reports import markdown
 
-app = FastAPI(title="Agent Evals Lab", lifespan=None)
-storage.init()
+
+@asynccontextmanager
+async def lifespan(app):
+    storage.init()
+    activity.init()
+    for key, _, _ in activity.unfinished():
+        if storage.get(key):
+            activity.emit(key, "Стенд", "Отчёт сохранён", "done")
+        else:
+            activity.emit(
+                key, "Стенд", "Выполнение прервано перезапуском сервиса", "failed"
+            )
+    yield
+
+
+app = FastAPI(title="Agent Evals Lab", docs_url="/docs/swagger", lifespan=lifespan)
 templates = Jinja2Templates(directory="lab/templates")
 app.mount("/static", StaticFiles(directory="lab/static"), name="static")
 
@@ -30,6 +46,11 @@ class RunInput(BaseModel):
     mode: Mode = "demo"
     policy: Policy = "staged"
     brief: str = Field(default=BASE, min_length=1, max_length=60000)
+
+
+@app.get("/docs", include_in_schema=False)
+def documentation(request: Request):
+    return templates.TemplateResponse(request=request, name="docs.html")
 
 
 @app.get("/health")
@@ -45,6 +66,7 @@ def home(request: Request, previous: str | None = None):
         name="index.html",
         context={
             "recent": storage.recent(),
+            "pending": activity.unfinished(include_errors=True),
             "live": ready(),
             "base": BASE,
             "changed": CHANGE,
@@ -53,8 +75,7 @@ def home(request: Request, previous: str | None = None):
     )
 
 
-@app.post("/api/runs", status_code=201)
-async def run(data: RunInput):
+def validate_run(data: RunInput):
     if not data.brief.strip():
         raise HTTPException(422, "Введите бриф.")
     if data.mode == "demo":
@@ -69,13 +90,17 @@ async def run(data: RunInput):
         raise HTTPException(
             422, "Для сравнения версий выберите прежние режим и стратегию."
         )
+    return parent
+
+
+async def execute(data, parent, key):
     started = monotonic()
     try:
         s = await workflow.ainvoke(
             dict(
                 **data.model_dump(exclude={"previous"}),
                 parent_spec=parent["spec"] if parent else None,
-                run_id=str(uuid4()),
+                run_id=key,
             )
         )
     except Exception as exc:
@@ -84,28 +109,104 @@ async def run(data: RunInput):
             502,
             "Ошибка выполнения. Проверьте доступность сметчика, провайдера и поддержку tool calling моделями.",
         ) from exc
+    activity.emit(key, "Evals", "Проверяем требования и арифметику сметы")
     s.update(
         checks=evaluate(s),
         created=datetime.now(UTC).isoformat(timespec="microseconds"),
         seconds=round(monotonic() - started, 2),
         writer=os.getenv("WRITER_MODEL") if data.mode == "live" else "Сценарный автор",
-        reviewer=(
-            os.getenv("REVIEWER_MODEL") if data.mode == "live" else "Сценарный ревьюер"
+        reviewer=" + ".join(
+            dict.fromkeys(
+                a["model"] for h in s["history"] for a in h.get("assessments", [])
+            )
         )
-        if data.policy != "baseline"
-        else "Без ревью",
+        or "Без ревью",
     )
     if parent:
         s["comparison"] = compare(parent, s)
     storage.save(s)
+    activity.emit(key, "Стенд", "Отчёт сохранён", "done")
     return s
+
+
+async def tracked_run(data, parent, key):
+    try:
+        return await execute(data, parent, key)
+    except Exception:
+        activity.emit(
+            key,
+            "Стенд",
+            "Запуск завершился ошибкой. Проверьте доступность провайдера и сметчика.",
+            "failed",
+        )
+        raise
+
+
+async def background_run(data, parent, key):
+    try:
+        await tracked_run(data, parent, key)
+    except Exception:  # noqa: BLE001 -- the terminal failure is already persisted
+        logging.getLogger("lab").warning("Background run failed: %s", key)
+
+
+@app.post("/api/runs", status_code=201)
+async def run(data: RunInput):
+    parent = validate_run(data)
+    key = str(uuid4())
+    activity.begin(key, data.brief)
+    return await tracked_run(data, parent, key)
+
+
+@app.get("/runs/{key}/activity")
+def show_activity(request: Request, key: str):
+    if not activity.status(key):
+        raise HTTPException(404)
+    return templates.TemplateResponse(
+        request=request, name="activity.html", context={"key": key}
+    )
+
+
+@app.get("/api/runs/{key}/events")
+async def stream_events(key: str, request: Request):
+    if not activity.status(key):
+        raise HTTPException(404)
+    try:
+        start = max(0, int(request.headers.get("Last-Event-ID", "0")))
+    except ValueError as exc:
+        raise HTTPException(400, "Некорректный идентификатор события") from exc
+
+    async def stream():
+        cursor = start
+        idle = 0
+        while not await request.is_disconnected():
+            state = activity.status(key)
+            rows = activity.events_after(key, cursor)
+            for cursor, payload in rows:
+                yield f"id: {cursor}\ndata: {payload}\n\n"
+            if rows:
+                idle = 0
+                continue
+            if state != "running":
+                break
+            if idle % 40 == 0:
+                yield ": heartbeat\n\n"
+            idle += 1
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/start")
 async def start(
     request: Request,
+    background: BackgroundTasks,
     mode: Annotated[Mode, Form()],
     policy: Annotated[Policy, Form()],
+    watch: bool = Form(False),
     fixture: str = Form("base"),
     brief: str = Form(""),
     previous: str = Form(""),
@@ -118,9 +219,16 @@ async def start(
         )
         if not 1 <= len(source) <= 60000:
             raise HTTPException(422, "Введите бриф длиной от 1 до 60 000 символов.")
-        s = await run(
-            RunInput(mode=mode, policy=policy, brief=source, previous=previous or None)
+        data = RunInput(
+            mode=mode, policy=policy, brief=source, previous=previous or None
         )
+        if watch:
+            parent = validate_run(data)
+            key = str(uuid4())
+            activity.begin(key, source)
+            background.add_task(background_run, data, parent, key)
+            return RedirectResponse(f"/runs/{key}/activity", status_code=303)
+        s = await run(data)
     except HTTPException as exc:
         return templates.TemplateResponse(
             request=request,
@@ -130,6 +238,10 @@ async def start(
                 "recent": storage.recent(),
                 "live": ready(),
                 "error": exc.detail,
+                "chosen_mode": mode,
+                "chosen_policy": policy,
+                "chosen_fixture": fixture,
+                "parent": storage.get(previous) if previous else None,
                 "base": BASE,
                 "changed": CHANGE,
                 "brief": brief,
@@ -148,7 +260,9 @@ def lookup(key):
 @app.get("/runs/{key}")
 def result(request: Request, key: str):
     return templates.TemplateResponse(
-        request=request, name="result.html", context={"s": lookup(key)}
+        request=request,
+        name="result.html",
+        context={"s": lookup(key), "has_activity": activity.status(key) is not None},
     )
 
 

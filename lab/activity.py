@@ -1,0 +1,73 @@
+"""Shared append-only event log for the local web and estimator processes."""
+
+import json
+import os
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
+
+
+def connect():
+    return sqlite3.connect(os.getenv("ACTIVITY_DB", "activity.sqlite3"), timeout=10)
+
+
+def init():
+    with closing(connect()) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, job TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS events_job_seq ON events(job,seq);
+        """)
+
+
+def record(db, key, actor, message, state):
+    data = {
+        "time": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "actor": actor,
+        "message": message,
+        "state": state,
+    }
+    db.execute(
+        "INSERT INTO events(job,payload) VALUES (?,?)",
+        (key, json.dumps(data, ensure_ascii=False)),
+    )
+
+
+def begin(key, brief):
+    with closing(connect()) as db, db:
+        db.execute("INSERT INTO jobs VALUES (?,?,'running')", (key, brief[:90]))
+        record(db, key, "Стенд", "Бриф принят", "running")
+
+
+def emit(key, actor, message, state="running"):
+    if not key:
+        return
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT status FROM jobs WHERE id=?", (key,)).fetchone()
+        if row and row[0] == "running":
+            record(db, key, actor, message, state)
+            if state != "running":
+                db.execute("UPDATE jobs SET status=? WHERE id=?", (state, key))
+
+
+def status(key):
+    with closing(connect()) as db:
+        row = db.execute("SELECT status FROM jobs WHERE id=?", (key,)).fetchone()
+        return row[0] if row else None
+
+
+def events_after(key, cursor):
+    with closing(connect()) as db:
+        return db.execute(
+            "SELECT seq,payload FROM events WHERE job=? AND seq>? ORDER BY seq LIMIT 200",
+            (key, cursor),
+        ).fetchall()
+
+
+def unfinished(include_errors=False):
+    where = "status IN ('running','failed')" if include_errors else "status='running'"
+    with closing(connect()) as db:
+        sql = f"SELECT id,title,status FROM jobs WHERE {where} ORDER BY rowid DESC"
+        return db.execute(sql + (" LIMIT 12" if include_errors else "")).fetchall()

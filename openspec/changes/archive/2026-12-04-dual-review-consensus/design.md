@@ -1,0 +1,2 @@
+## Decisions
+A LangGraph subgraph runs two first-pass reviewers with the same artifact and without exposing the peer response. Each then checks only the other reviewer's findings against the source artifact. An empty list requires a short assessment summary. Disagreements are retained for verification in the existing one-repair workflow. Missing secondary configuration preserves a single reviewer; configured model failures fail the run and baseline skips reviews. No extra arbiter model or unbounded debate.

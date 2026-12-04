@@ -35,10 +35,6 @@ class Budget(BaseModel):
     rows: list[Work] = Field(min_length=1, max_length=100)
 
 
-class Review(BaseModel):
-    issues: list[str]
-
-
 # Hand-authored teaching data in person-hours. Includes design and acceptance work.
 CATALOG = {
     "contract": (

@@ -5,8 +5,10 @@ from uuid import uuid4
 import httpx
 from langgraph.graph import END, START, StateGraph
 
-from .domain import CATALOG, Requirement, Review, Specification, demo_keys
+from . import activity
+from .domain import CATALOG, Requirement, Specification, demo_keys
 from .models import structured
+from .review import panel
 
 
 class State(TypedDict, total=False):
@@ -27,6 +29,13 @@ def event(s, stage, **details):
 
 
 async def draft(s):
+    activity.emit(
+        s["run_id"],
+        os.environ["WRITER_MODEL"] if s["mode"] == "live" else "Автор",
+        "Исправляем ТЗ по замечаниям"
+        if s.get("issues")
+        else "Готовим требования и критерии приёмки",
+    )
     if s["mode"] == "demo":
         keys = demo_keys(s["brief"])
         # Deliberate fixture defect: the scripted writer overlooks retries until reviewed.
@@ -44,13 +53,16 @@ async def draft(s):
         spec = await structured(
             "WRITER",
             Specification,
-            "Ты системный аналитик. Сформируй техническое задание. У каждого требования уникальный стабильный key, заголовок и проверяемый критерий приёмки. Приводи открытые вопросы, сохрани действующие требования и учти замечания.",
+            "Ты системный аналитик. Заказчик описывает идею своими словами, иногда в одном предложении. Составь предварительное ТЗ даже при неполных данных. Уточнения о продукте вынеси в открытые вопросы, проектные допущения явно обозначь. Ставку и метод расчёта определяет сервис сметы. У каждого требования уникальный стабильный key, заголовок и проверяемый критерий приёмки. Приводи открытые вопросы, сохрани действующие требования и учти замечания.",
             {
                 "brief": s["brief"],
                 "previous": s.get("spec") or s.get("parent_spec"),
                 "review": s.get("issues", []),
             },
         )
+    activity.emit(
+        s["run_id"], "Автор", f"Подготовлено требований: {len(spec.requirements)}"
+    )
     keys = [r.key for r in spec.requirements]
     if len(keys) != len(set(keys)):
         raise ValueError("Автор вернул повторяющиеся ключи требований.")
@@ -62,27 +74,33 @@ async def draft(s):
 
 
 async def review(s, stage):
-    if s["mode"] == "demo":
-        issues = (
-            []
-            if any(r["key"] == "retry" for r in s["spec"]["requirements"])
-            else ["Пропущен повтор запроса после потери ответа."]
-        )
-    else:
-        result = await structured(
-            "REVIEWER",
-            Review,
-            "Проверь результат по исходному брифу. Указывай конкретные пропуски, противоречия или необоснованные сметные допущения со ссылкой на требование. issues пуст, если замечаний нет.",
-            {
+    result = await panel.ainvoke(
+        {
+            "mode": s["mode"],
+            "run_id": s["run_id"],
+            "stage": stage,
+            "artifact": {
                 "brief": s["brief"],
                 "spec": s["spec"],
                 "estimate": s.get("estimate")
                 if stage == "Проверка сметы и ТЗ"
                 else None,
             },
-        )
-        issues = result.issues
-    return {"issues": issues, "history": event(s, stage, issues=issues)}
+        }
+    )
+    assessments = [result[key] for key in ("primary", "secondary") if result[key]]
+    activity.emit(s["run_id"], "LangGraph", result["decision"])
+    return {
+        "issues": result["issues"],
+        "history": event(
+            s,
+            stage,
+            issues=result["issues"],
+            assessments=assessments,
+            findings=result["findings"],
+            decision=result["decision"],
+        ),
+    }
 
 
 async def inspect_spec(s):
@@ -94,6 +112,7 @@ async def inspect_final(s):
 
 
 async def price(s):
+    activity.emit(s["run_id"], "A2A", "Запрашиваем карточку сметчика и передаём ТЗ")
     host = os.environ.get("ESTIMATOR_URL", "http://localhost:8001")
     async with httpx.AsyncClient(timeout=300) as client:
         card = await client.get(host + "/.well-known/agent-card.json")
@@ -122,10 +141,19 @@ async def price(s):
         if task["status"]["state"] != "completed" or task["contextId"] != s["run_id"]:
             raise ValueError("Ответ сметчика не соответствует запуску.")
         estimate = task["artifacts"][0]["parts"][0]["data"]
+        activity.emit(
+            s["run_id"],
+            "Сметчик",
+            f"Смета получена · {estimate['assisted_rub']} ₽ с AI",
+        )
     return {
         "estimate": estimate,
         "history": event(
-            s, "Расчёт сметы", task=task["id"], total=estimate["assisted_rub"]
+            s,
+            "Расчёт сметы",
+            task=task["id"],
+            total=estimate["assisted_rub"],
+            tools=[{"name": t["tool"], "query": t["query"]} for t in estimate["tools"]],
         ),
     }
 

@@ -1,7 +1,10 @@
 import hashlib
+import json
 import os
 import re
 from contextlib import closing
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 from qdrant_client import QdrantClient, models
 
@@ -48,6 +51,8 @@ def seed():
                     vector=vector(title + " " + acceptance),
                     payload={
                         "id": key,
+                        "domain": "booking",
+                        "scope": acceptance,
                         "title": title,
                         "manual": manual,
                         "assisted": assisted,
@@ -55,12 +60,37 @@ def seed():
                     },
                 )
             )
+        examples = json.loads(
+            Path(__file__).with_name("work_examples.json").read_text(encoding="utf-8")
+        )
+        for record in examples:
+            points.append(
+                models.PointStruct(
+                    id=str(
+                        uuid5(NAMESPACE_URL, "agent-evals-lab/work/" + record["id"])
+                    ),
+                    vector=vector(record["title"] + " " + record["scope"]),
+                    payload={**record, "synthetic": True},
+                )
+            )
         db.upsert(COLLECTION, points, wait=True)
 
 
-def search(text: str) -> list[dict]:
+def search(text: str, domain: str | None = None) -> list[dict]:
     with closing(client()) as db:
         hits = db.query_points(
-            COLLECTION, query=vector(text), limit=3, with_payload=True
+            COLLECTION,
+            query=vector(text),
+            limit=3,
+            with_payload=True,
+            query_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="domain", match=models.MatchValue(value=domain)
+                    )
+                ]
+            )
+            if domain
+            else None,
         ).points
     return [dict(hit.payload, score=round(hit.score, 4)) for hit in hits]

@@ -10,6 +10,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from pydantic import BaseModel
 
+from . import activity
 from .domain import Budget, Mode, Specification, Work
 from .knowledge import seed
 from .models import chat, structured
@@ -22,6 +23,7 @@ class EstimateInput(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app):
+    activity.init()
     for attempt in range(30):
         try:
             await asyncio.to_thread(seed)
@@ -64,7 +66,8 @@ def card(request: Request):
     }
 
 
-async def estimate(data: EstimateInput):
+async def estimate(data: EstimateInput, context_id: str | None = None):
+    activity.emit(context_id, "Сметчик", "Открываем MCP-сессию")
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "lab.mcp_server"],
@@ -78,10 +81,16 @@ async def estimate(data: EstimateInput):
         await mcp.initialize()
 
         async def call(name, args):
+            detail = args.get("query")
+            activity.emit(context_id, "MCP", f"{name} · {detail}" if detail else name)
             result = await mcp.call_tool(name, args)
             if result.isError:
                 raise ValueError(f"Ошибка инструмента {name}")
             value = json.loads(result.content[0].text)
+            if name == "search_similar_work":
+                activity.emit(
+                    context_id, "Qdrant", f"Поиск вернул аналогов: {len(value)}"
+                )
             events.append({"tool": name, "query": args.get("query"), "output": value})
             return value
 
@@ -89,7 +98,9 @@ async def estimate(data: EstimateInput):
         if data.mode == "demo":
             rows = []
             for req in data.spec.requirements:
-                hits = await call("search_similar_work", {"query": req.title})
+                hits = await call(
+                    "search_similar_work", {"query": req.title, "domain": "booking"}
+                )
                 ref = next((item for item in hits if item["id"] == req.key), None)
                 if ref is None:
                     raise ValueError(f"Не найден учебный аналог {req.key}")
@@ -120,6 +131,7 @@ async def estimate(data: EstimateInput):
                     }
                 ]
             )
+            activity.emit(context_id, "Сметчик", "Модель выбирает поисковые запросы")
             response = await choices.ainvoke(
                 [
                     (
@@ -132,10 +144,11 @@ async def estimate(data: EstimateInput):
             for choice in response.tool_calls[:5]:
                 if choice["name"] == search_tool.name:
                     await call(choice["name"], choice["args"])
+            activity.emit(context_id, "Сметчик", "Модель оценивает часы по требованиям")
             budget = await structured(
                 "WRITER",
                 Budget,
-                "Оцени человеко-часы по каждому ключу требования. Для каждого требования одна строка со своим key. В basis приведи основание и допущение об AI. Аналоги синтетические.",
+                "По каждому требованию оцени два сценария с одинаковыми критериями приёмки: manual — часы работы человека вручную, assisted — часы участия человека при работе с AI, включая проверку результата. Покажи предположения и причину различия часов. Ставку предоставляет get_rate_card, итог в рублях рассчитывает calculate_estimate. Для каждого требования одна строка со своим key. В basis приведи основание и допущение об AI. Аналоги синтетические.",
                 {"spec": data.spec.model_dump(), "sources": events},
             )
         required = {r.key for r in data.spec.requirements}
@@ -168,7 +181,7 @@ async def rpc(request: Request):
     except (KeyError, IndexError, TypeError, ValueError):
         return error(-32602, "Invalid estimate input")
     try:
-        result = await estimate(data)
+        result = await estimate(data, message.get("contextId"))
     except Exception as exc:  # noqa: BLE001 -- convert service failures to JSON-RPC errors
         return error(-32603, f"Ошибка расчёта ({type(exc).__name__})")
     artifact = {

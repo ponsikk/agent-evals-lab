@@ -2,20 +2,28 @@
 <h1>Лаборатория<br>оценки агентов<span>.</span></h1>
 <div class="grid"><section><h2>Новый эксперимент</h2>
 {% if error %}<p role="alert" class="error">{{ error }}</p>{% endif %}
-<form action="/start" method="post">
+<form action="/start" method="post"><input type="hidden" name="watch" value="true">
+{% set selected_mode = chosen_mode|default(parent.mode if parent else ("live" if live else "demo")) %}
+{% set selected_policy = chosen_policy|default(parent.policy if parent else "staged") %}
 {% if parent %}<input type="hidden" name="previous" value="{{ parent.run_id }}"><p>Новая версия для {{ parent.spec.title }} · {{ parent.policy }}</p>{% endif %}
-<label for="mode">Исполнение</label><select id="mode" name="mode"><option value="demo">Демо · сценарные ответы</option><option value="live" {% if parent and parent.mode=="live" %}selected{% endif %} {% if not live %}disabled{% endif %}>Live · подключённые модели</option></select>
+<label for="mode">Исполнение</label><select id="mode" name="mode"><option value="demo">Демо · сценарные ответы</option><option value="live" {% if selected_mode=="live" %}selected{% endif %} {% if not live %}disabled{% endif %}>Live · запросы через провайдера</option></select>
 {% if not live %}<small>Для Live укажите ключ и имена моделей в .env.</small>{% endif %}
-<div id="fixtures"><label for="fixture">Учебный бриф</label><select id="fixture" name="fixture"><option value="base">v1 · Бронирование переговорок</option><option value="changed" {% if parent %}selected{% endif %}>v2 · Перенос встречи в серии</option></select>
+<div id="fixtures"><label for="fixture">Учебный бриф</label><select id="fixture" name="fixture"><option value="base">v1 · Бронирование переговорок</option><option value="changed" {% if chosen_fixture|default("changed" if parent else "base")=="changed" %}selected{% endif %}>v2 · Перенос встречи в серии</option></select>
 <p class="excerpt" id="preview">{{ base }}</p></div>
-<div id="custom" hidden><label for="brief">Текст брифа</label><textarea id="brief" name="brief" rows="6" maxlength="60000">{{ brief|default(parent.brief if parent else '') }}</textarea></div>
-<label for="policy">Стратегия проверки</label><select id="policy" name="policy"><option value="staged">Ревью ТЗ и финального результата</option><option value="final" {% if parent and parent.policy=="final" %}selected{% endif %}>Только финальное ревью</option><option value="baseline" {% if parent and parent.policy=="baseline" %}selected{% endif %}>Без ревью</option></select>
+<div id="custom" hidden><label for="brief">Что вы хотите сделать?</label><textarea id="brief" name="brief" placeholder="Хотим, чтобы сотрудники бронировали переговорки с телефона и видели, какие комнаты свободны. Сколько будет стоить разработка?" rows="4" maxlength="60000">{{ brief|default(parent.brief if parent else '') }}</textarea></div>
+<label for="policy">Стратегия проверки</label><select id="policy" name="policy"><option value="staged">Ревью ТЗ и финального результата</option><option value="final" {% if selected_policy=="final" %}selected{% endif %}>Только финальное ревью</option><option value="baseline" {% if selected_policy=="baseline" %}selected{% endif %}>Без ревью</option></select>
 <button type="submit">Запустить эксперимент →</button></form></section>
-<aside><h2>История запусков</h2>{% for id, date, title in recent %}<a class="entry" href="/runs/{{ id }}"><b>{{ title }}</b><small>{{ date[:19]|replace('T',' ') }} UTC</small></a>{% else %}<p>После первого запуска здесь появятся ТЗ, смета и протокол проверки.</p>{% endfor %}</aside></div>
+<aside>{% if pending %}<h2>Журнал запусков</h2>{% for id, title, status in pending %}<a class="entry" href="/runs/{{ id }}/activity"><b>{{ title }}</b><small>{{ "Выполняется" if status=="running" else "Ошибка" }}</small></a>{% endfor %}{% endif %}<h2>История запусков</h2>{% for id, date, title in recent %}<a class="entry" href="/runs/{{ id }}"><b>{{ title }}</b><small>{{ date[:19]|replace('T',' ') }} UTC</small></a>{% else %}<p>После первого запуска здесь появятся ТЗ, смета и протокол проверки.</p>{% endfor %}</aside></div>
 <script>
 const mode = document.querySelector('#mode'), fixture = document.querySelector('#fixture');
 const briefs = {base: {{ base|tojson }}, changed: {{ changed|tojson }}};
-function fields(){document.querySelector('#fixtures').hidden=mode.value==='live';document.querySelector('#custom').hidden=mode.value!=='live';}
+function fields() {
+  const live = mode.value === 'live';
+  document.querySelector('#fixtures').hidden = live;
+  document.querySelector('#custom').hidden = !live;
+  document.querySelector('#brief').required = live;
+  document.querySelector('button[type="submit"]').textContent = live ? 'Получить ТЗ и смету · Live' : 'Запустить эксперимент →';
+}
 mode.addEventListener('change', fields); fields(); document.querySelector('#preview').textContent=briefs[fixture.value];
 fixture.addEventListener('change',()=>document.querySelector('#preview').textContent=briefs[fixture.value]);
 document.querySelector('form').addEventListener('submit',e=>{const b=e.target.querySelector('button');b.disabled=true;b.textContent='Идёт расчёт…';});

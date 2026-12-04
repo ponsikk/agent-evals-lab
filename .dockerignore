@@ -4,3 +4,6 @@
 **/__pycache__
 *.sqlite3*
 openspec
+dist/
+build/
+.ruff_cache/

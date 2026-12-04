@@ -5,7 +5,7 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 ENV PATH="/app/.venv/bin:$PATH" UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project && useradd --create-home lab && mkdir /data && chown lab:lab /data
+RUN uv sync --locked --no-dev --no-install-project && useradd --create-home lab && mkdir /data /activity && chown lab:lab /data /activity
 COPY lab ./lab
 COPY tests ./tests
 USER lab

@@ -9,9 +9,9 @@ server = FastMCP("estimate-tools")
 
 
 @server.tool()
-def search_similar_work(query: str) -> str:
-    """Find up to three synthetic work examples by Russian task description."""
-    return json.dumps(search(query), ensure_ascii=False)
+def search_similar_work(query: str, domain: str | None = None) -> str:
+    """Find up to three teaching analogs by Russian task description. Optional domain: booking, appointments, orders, documents, support, analytics, fieldwork."""
+    return json.dumps(search(query, domain), ensure_ascii=False)
 
 
 @server.tool()

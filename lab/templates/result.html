@@ -1,13 +1,14 @@
 {% extends "layout.html" %}{% block content %}
 <a href="/">← Все эксперименты</a><h1>{{ s.spec.title }}<span>.</span></h1>
 <p>{{ s.writer }} · {{ s.reviewer }} · {{ s.policy }} · {{ s.seconds }} с</p>
-<div class="actions"><a href="/?previous={{ s.run_id }}">Новая версия →</a><a href="/runs/{{ s.run_id }}/spec.md">Скачать ТЗ и смету ↓</a><a href="/runs/{{ s.run_id }}/audit.md">Скачать протокол ↓</a></div>
+{% if s.issues %}<p class="error">Открытые замечания после последней проверки: {{ s.issues|length }}.</p>{% endif %}
+<div class="actions">{% if has_activity %}<a href="/runs/{{ s.run_id }}/activity">Журнал событий</a>{% endif %}<a href="/?previous={{ s.run_id }}">Новая версия →</a><a href="/runs/{{ s.run_id }}/spec.md">Скачать ТЗ и смету ↓</a><a href="/runs/{{ s.run_id }}/audit.md">Скачать протокол ↓</a></div>
 {% if s.comparison %}<section><h2>Изменение сметы · {{ '%+d'|format(s.comparison.delta) }} ₽</h2><a href="/runs/{{ s.comparison.previous }}">Предыдущая версия</a>{% for r in s.comparison.rows %}<p>{{ r.change }} · {{ r.title }} · {{ '%+d'|format(r.delta) }} ₽</p>{% endfor %}</section>{% endif %}
 <section><h2>Смета</h2><div class="scroll"><table><thead><tr><th>Работа</th><th>Вручную, ч</th><th>С AI, ч</th><th>С AI, ₽</th></tr></thead><tbody>
 {% for r in s.estimate.rows %}<tr><td>{{ r.title }}<small>{{ r.basis }}</small></td><td>{{ r.manual }}</td><td>{{ r.assisted }}</td><td>{{ r.assisted_rub }}</td></tr>{% endfor %}
 </tbody></table></div><p>Вручную <b>{{ s.estimate.manual_rub }} ₽</b> · С AI <b>{{ s.estimate.assisted_rub }} ₽</b> · Учебная ставка 1 500 ₽/ч</p></section>
 <div class="grid"><section><h2>Проверки</h2>{% for c in s.checks %}<p><b class="{{ 'good' if c.ok else 'error' }}">{{ 'PASS' if c.ok else 'FAIL' }}</b> · {{ c.name }} {% if c.missing %}({{ c.missing|join(', ') }}){% endif %}</p>{% endfor %}
-<h2>Ход выполнения</h2><ol>{% for e in s.history %}<li>{{ e.stage }}{% for i in e.issues %}<small>{{ i }}</small>{% endfor %}</li>{% endfor %}</ol></section>
+<h2>Ход выполнения</h2><ol>{% for e in s.history %}<li>{{ e.stage }}{% if e.task %}<small>A2A · задача сметчика {{ e.task }}</small>{% endif %}{% if e.tools %}<details><summary>Вызовы MCP ({{ e.tools|length }})</summary><ul>{% for t in e.tools %}<li>{{ t.name }}{% if t.query %} · {{ t.query }}{% endif %}</li>{% endfor %}</ul></details>{% endif %}{% if e.assessments %}<p><b>{{ e.decision }}</b></p>{% for a in e.assessments %}<p><b>{{ a.model }}</b> · замечаний: {{ a.issues|length }}<br>{{ a.summary }}</p>{% endfor %}{% for f in e.findings %}<p>{{ f.author }} · {{ f.issue }}{% if f.peer %}<br>{{ f.peer }} · {{ "подтверждает" if f.verdict=="confirm" else "оспаривает" }}: {{ f.reason }}{% endif %}</p>{% endfor %}{% elif e.issues %}{% for i in e.issues %}<small>{{ i }}</small>{% endfor %}{% endif %}</li>{% endfor %}</ol></section>
 <section><h2>Приёмка</h2>{% for r in s.spec.requirements %}<p><b>{{ r.title }}</b><br>{{ r.acceptance }}</p>{% endfor %}
 {% if s.spec.questions %}<h2>Открытые вопросы</h2>{% for q in s.spec.questions %}<p>{{ q }}</p>{% endfor %}{% endif %}</section></div>
 {% endblock %}
