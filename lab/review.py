@@ -8,7 +8,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from . import activity
-from .models import structured
+from .models import model_actor, structured
 
 
 class Assessment(BaseModel):
@@ -26,6 +26,10 @@ class Vote(BaseModel):
     number: int = Field(ge=1)
     verdict: Literal["confirm", "dispute"]
     reason: str = Field(min_length=1)
+
+    kind: Literal["defect", "question", "external"] = "external"
+    evidence: str = Field(default="", max_length=320)
+    headline: str = Field(default="", max_length=140)
 
 
 class PeerReview(BaseModel):
@@ -64,7 +68,11 @@ async def assess(state, slot):
     model = ("Демо · " + role) if demo else os.getenv(role + "_MODEL")
     if not model and slot == "secondary":
         return {slot: {}}
-    activity.emit(state["run_id"], model, state["stage"] + " · независимое чтение")
+    activity.emit(
+        state["run_id"],
+        model if demo else model_actor(role),
+        state["stage"] + " · независимое чтение, результат по схеме Assessment",
+    )
     if demo:
         keys = [r["key"] for r in state["artifact"]["spec"]["requirements"]]
         if slot == "primary" and "retry" not in keys:
@@ -94,7 +102,9 @@ async def peer_check(state, slot):
     if not reviewer or not target or not target["issues"]:
         return {slot + "_votes": []}
     activity.emit(
-        state["run_id"], reviewer["model"], "Проверяем замечания второго ревьюера"
+        state["run_id"],
+        reviewer["model"] if state["mode"] == "demo" else model_actor(ROLES[slot]),
+        "Перекрёстная проверка · оцениваем замечания коллеги по брифу и документу",
     )
     if state["mode"] == "demo":
         votes = [
@@ -102,6 +112,9 @@ async def peer_check(state, slot):
                 number=i,
                 verdict="confirm",
                 reason="Отдельный критерий повтора действительно отсутствует.",
+                kind="defect",
+                evidence="Повтор запроса после потери ответа возвращает прежнюю бронь.",
+                headline="Добавить приёмку повторного запроса",
             )
             for i in range(1, len(target["issues"]) + 1)
         ]
@@ -115,7 +128,7 @@ async def peer_check(state, slot):
                 PeerReview,
                 "Перепроверь каждое пронумерованное замечание коллеги по брифу и артефакту. "
                 "На каждый номер дай ровно одно решение confirm или dispute и краткое проверяемое основание. "
-                "Если доказательств недостаточно, выбери dispute и поясни, чего не хватает.",
+                "Если доказательств недостаточно, выбери dispute и поясни, чего не хватает. В kind укажи defect для конкретной ошибки, question для решения заказчика, external для гипотезы, требующей внешней проверки. В evidence скопируй дословно 12–320 символов из брифа, требования, вопроса или основания строки сметы, иначе оставь пустым. В headline кратко назови предмет замечания.",
                 {"artifact": state["artifact"], "findings": numbered},
             )
             votes = result.votes
@@ -146,6 +159,10 @@ def reconcile(state):
                     "verdict": status,
                     "peer": state[other].get("model"),
                     "reason": vote["reason"] if vote else "",
+                    **{
+                        k: vote[k] if vote else ""
+                        for k in ("kind", "evidence", "headline")
+                    },
                 }
             )
             if status == "dispute":

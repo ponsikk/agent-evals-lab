@@ -7,7 +7,8 @@ from langgraph.graph import END, START, StateGraph
 
 from . import activity
 from .domain import CATALOG, Requirement, Specification, demo_keys
-from .models import structured
+from .finding_eval import evaluate_findings
+from .models import model_actor, structured
 from .review import panel
 
 
@@ -31,7 +32,14 @@ def event(s, stage, **details):
 async def draft(s):
     activity.emit(
         s["run_id"],
-        os.environ["WRITER_MODEL"] if s["mode"] == "live" else "Автор",
+        "LangGraph",
+        "Узел draft · одна доработка"
+        if s.get("issues")
+        else "Узел draft · начинаем с ТЗ",
+    )
+    activity.emit(
+        s["run_id"],
+        model_actor("WRITER") if s["mode"] == "live" else "Демо · сценарный автор",
         "Исправляем ТЗ по замечаниям"
         if s.get("issues")
         else "Готовим требования и критерии приёмки",
@@ -61,7 +69,9 @@ async def draft(s):
             },
         )
     activity.emit(
-        s["run_id"], "Автор", f"Подготовлено требований: {len(spec.requirements)}"
+        s["run_id"],
+        "Pydantic",
+        f"ТЗ соответствует схеме · требований: {len(spec.requirements)}",
     )
     keys = [r.key for r in spec.requirements]
     if len(keys) != len(set(keys)):
@@ -74,22 +84,42 @@ async def draft(s):
 
 
 async def review(s, stage):
+    artifact = {
+        "brief": s["brief"],
+        "spec": s["spec"],
+        "estimate": s.get("estimate") if stage == "Проверка сметы и ТЗ" else None,
+    }
+    activity.emit(
+        s["run_id"],
+        "LangGraph",
+        stage
+        + " · запускаем независимые ветви ревью и ждём их перед перекрёстной проверкой",
+    )
     result = await panel.ainvoke(
         {
             "mode": s["mode"],
             "run_id": s["run_id"],
             "stage": stage,
-            "artifact": {
-                "brief": s["brief"],
-                "spec": s["spec"],
-                "estimate": s.get("estimate")
-                if stage == "Проверка сметы и ТЗ"
-                else None,
-            },
+            "artifact": artifact,
         }
+    )
+    evaluated = evaluate_findings(result["findings"], artifact)
+    activity.emit(
+        s["run_id"],
+        "Eval · Python",
+        f"Сверили цитаты с документом · с опорой на текст: {evaluated['counts']['grounded']}, уточнений: {evaluated['counts']['clarify']}, на ручную проверку: {evaluated['counts']['manual']}",
     )
     assessments = [result[key] for key in ("primary", "secondary") if result[key]]
     activity.emit(s["run_id"], "LangGraph", result["decision"])
+    if result["issues"] and not s.get("repaired"):
+        route = "Возвращаем замечания автору на единственную доработку"
+    elif stage == "Проверка ТЗ":
+        route = "Передаём ТЗ сметчику"
+    elif result["issues"]:
+        route = "Доработка уже использована · сохраняем оставшиеся замечания"
+    else:
+        route = "Финальное ревью завершено · переходим к итоговым проверкам"
+    activity.emit(s["run_id"], "LangGraph", route)
     return {
         "issues": result["issues"],
         "history": event(
@@ -97,6 +127,7 @@ async def review(s, stage):
             stage,
             issues=result["issues"],
             assessments=assessments,
+            review_eval=evaluated,
             findings=result["findings"],
             decision=result["decision"],
         ),
@@ -112,7 +143,11 @@ async def inspect_final(s):
 
 
 async def price(s):
-    activity.emit(s["run_id"], "A2A", "Запрашиваем карточку сметчика и передаём ТЗ")
+    activity.emit(
+        s["run_id"],
+        "A2A",
+        "Читаем Agent Card и отправляем ТЗ сметчику через JSON-RPC message/send",
+    )
     host = os.environ.get("ESTIMATOR_URL", "http://localhost:8001")
     async with httpx.AsyncClient(timeout=300) as client:
         card = await client.get(host + "/.well-known/agent-card.json")
@@ -143,7 +178,7 @@ async def price(s):
         estimate = task["artifacts"][0]["parts"][0]["data"]
         activity.emit(
             s["run_id"],
-            "Сметчик",
+            "A2A · Task / Artifact",
             f"Смета получена · {estimate['assisted_rub']} ₽ с AI",
         )
     return {

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from . import activity
 from .domain import Budget, Mode, Specification, Work
 from .knowledge import seed
-from .models import chat, structured
+from .models import chat, model_actor, structured
 
 
 class EstimateInput(BaseModel):
@@ -67,7 +67,11 @@ def card(request: Request):
 
 
 async def estimate(data: EstimateInput, context_id: str | None = None):
-    activity.emit(context_id, "Сметчик", "Открываем MCP-сессию")
+    activity.emit(
+        context_id,
+        "MCP",
+        "Сметчик запускает локальный сервер инструментов и открывает сессию по stdio",
+    )
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "lab.mcp_server"],
@@ -82,7 +86,16 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
 
         async def call(name, args):
             detail = args.get("query")
-            activity.emit(context_id, "MCP", f"{name} · {detail}" if detail else name)
+            descriptions = {
+                "get_rate_card": "читаем ставку",
+                "calculate_estimate": "считаем рубли по часам и ставке",
+                "search_similar_work": "ищем аналоги",
+            }
+            activity.emit(
+                context_id,
+                "MCP",
+                f"{name} · {descriptions[name]}" + (f" · {detail}" if detail else ""),
+            )
             result = await mcp.call_tool(name, args)
             if result.isError:
                 raise ValueError(f"Ошибка инструмента {name}")
@@ -131,7 +144,11 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
                     }
                 ]
             )
-            activity.emit(context_id, "Сметчик", "Модель выбирает поисковые запросы")
+            activity.emit(
+                context_id,
+                model_actor("WRITER"),
+                "Tool calling · модель выбирает запросы к инструменту поиска",
+            )
             response = await choices.ainvoke(
                 [
                     (
@@ -144,7 +161,11 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
             for choice in response.tool_calls[:5]:
                 if choice["name"] == search_tool.name:
                     await call(choice["name"], choice["args"])
-            activity.emit(context_id, "Сметчик", "Модель оценивает часы по требованиям")
+            activity.emit(
+                context_id,
+                model_actor("WRITER"),
+                "Оцениваем часы вручную и с AI по требованиям и результатам поиска · схема Budget",
+            )
             budget = await structured(
                 "WRITER",
                 Budget,
@@ -157,6 +178,11 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
             or {r.key for r in budget.rows} != required
         ):
             raise ValueError("Строки сметы не соответствуют требованиям")
+        activity.emit(
+            context_id,
+            "Python",
+            "Проверили соответствие ключей строк сметы требованиям",
+        )
         totals = await call("calculate_estimate", {"budget": budget.model_dump()})
     return dict(totals, tools=events)
 

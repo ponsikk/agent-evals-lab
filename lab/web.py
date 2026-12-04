@@ -1,10 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
@@ -17,6 +18,7 @@ from . import activity, storage
 from .compare import compare
 from .domain import BASE, CHANGE, Mode, Policy, demo_keys
 from .evaluation import evaluate
+from .finding_eval import LABELS, final_review_eval, finding_id
 from .flow import workflow
 from .models import ready
 from .reports import markdown
@@ -28,7 +30,7 @@ async def lifespan(app):
     activity.init()
     for key, _, _ in activity.unfinished():
         if storage.get(key):
-            activity.emit(key, "Стенд", "Отчёт сохранён", "done")
+            activity.emit(key, "SQLite", "Отчёт сохранён", "done")
         else:
             activity.emit(
                 key, "Стенд", "Выполнение прервано перезапуском сервиса", "failed"
@@ -111,6 +113,7 @@ async def execute(data, parent, key):
         ) from exc
     activity.emit(key, "Evals", "Проверяем требования и арифметику сметы")
     s.update(
+        review_eval=final_review_eval(s),
         checks=evaluate(s),
         created=datetime.now(UTC).isoformat(timespec="microseconds"),
         seconds=round(monotonic() - started, 2),
@@ -125,7 +128,7 @@ async def execute(data, parent, key):
     if parent:
         s["comparison"] = compare(parent, s)
     storage.save(s)
-    activity.emit(key, "Стенд", "Отчёт сохранён", "done")
+    activity.emit(key, "SQLite", "Отчёт сохранён", "done")
     return s
 
 
@@ -254,7 +257,47 @@ def lookup(key):
     s = storage.get(key)
     if not s:
         raise HTTPException(404)
+    if "review_eval" not in s:
+        s["review_eval"] = final_review_eval(s)
+    if s["review_eval"]:
+        labels = storage.finding_labels(key)
+        for item in s["review_eval"]["items"]:
+            item["id"] = finding_id(item["issue"])
+            item["label"] = labels.get(item["id"])
     return s
+
+
+@app.post("/runs/{key}/feedback/{item_id}")
+def save_feedback(
+    key: str, item_id: str, label: Annotated[Literal["useful", "noise"], Form()]
+):
+    review = lookup(key)["review_eval"]
+    if not review or not any(item["id"] == item_id for item in review["items"]):
+        raise HTTPException(404)
+    storage.label_finding(key, item_id, label)
+    return RedirectResponse(f"/runs/{key}#feedback-{item_id}", status_code=303)
+
+
+@app.get("/runs/{key}/feedback.jsonl")
+def feedback_examples(key: str):
+    s = lookup(key)
+    review = s["review_eval"] or {"items": []}
+    rows = (
+        {
+            "run_id": key,
+            "brief": s["brief"],
+            "spec": s["spec"],
+            "estimate": s["estimate"],
+            "finding": item,
+        }
+        for item in review["items"]
+        if item["label"]
+    )
+    return PlainTextResponse(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="feedback.jsonl"'},
+    )
 
 
 @app.get("/runs/{key}")
@@ -262,7 +305,11 @@ def result(request: Request, key: str):
     return templates.TemplateResponse(
         request=request,
         name="result.html",
-        context={"s": lookup(key), "has_activity": activity.status(key) is not None},
+        context={
+            "labels": LABELS,
+            "s": lookup(key),
+            "has_activity": activity.status(key) is not None,
+        },
     )
 
 

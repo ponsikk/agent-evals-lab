@@ -1,8 +1,29 @@
+# Local development and specifications
+/openspec/
 .env
+.env.*
+!.env.example
 .venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Python tools and test output
 __pycache__/
-*.sqlite3*
+*.py[cod]
 .pytest_cache/
-dist/
-build/
 .ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Desktop bundles and local runtime data
+/dist/
+/build/
+*.sqlite3*
+*.log
+/qdrant_storage/

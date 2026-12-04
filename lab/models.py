@@ -1,5 +1,6 @@
 import json
 import os
+from urllib.parse import urlsplit
 
 from langchain_openai import ChatOpenAI
 
@@ -8,6 +9,12 @@ def ready() -> bool:
     return all(
         os.getenv(k) for k in ("MODEL_API_KEY", "WRITER_MODEL", "REVIEWER_MODEL")
     )
+
+
+def model_actor(role):
+    host = urlsplit(os.getenv("MODEL_BASE_URL", "https://openrouter.ai/api/v1")).hostname
+    provider = "OpenRouter" if host == "openrouter.ai" else "LLM API"
+    return f"LangChain · {provider} · {os.getenv(role + '_MODEL', role)}"
 
 
 def chat(role: str):

@@ -1,5 +1,7 @@
 import json
 
+from .finding_eval import LABELS, final_review_eval
+
 
 def markdown(s, kind):
     lines = [
@@ -43,6 +45,15 @@ def markdown(s, kind):
                 f"- {'PASS' if c['ok'] else 'FAIL'} · {c['name']} "
                 + ", ".join(c.get("missing", []))
             ]
+        review = final_review_eval(s)
+        if review is not None:
+            lines += ["", "## Замечания финального ревью"]
+            for group, label in LABELS.items():
+                lines.append(f"- {label} · {review['counts'][group]}")
+            for item in review["items"]:
+                lines.append(f"- {LABELS[item['group']]} · {item['headline']}")
+                if item["source"]:
+                    lines.append(f"  {item['source']} · «{item['quote']}»")
         lines += [
             "",
             "## Ход выполнения",

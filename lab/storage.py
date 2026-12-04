@@ -14,6 +14,28 @@ def init():
             "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, created TEXT NOT NULL, title TEXT NOT NULL, result TEXT NOT NULL)"
         )
 
+        db.execute("""CREATE TABLE IF NOT EXISTS finding_labels (
+            run_id TEXT NOT NULL, finding_id TEXT NOT NULL, label TEXT NOT NULL,
+            PRIMARY KEY(run_id, finding_id))""")
+
+
+def label_finding(run_id, finding_id, label):
+    with closing(connect()) as db, db:
+        db.execute(
+            """INSERT INTO finding_labels VALUES (?, ?, ?)
+                      ON CONFLICT(run_id, finding_id) DO UPDATE SET label=excluded.label""",
+            (run_id, finding_id, label),
+        )
+
+
+def finding_labels(run_id):
+    with closing(connect()) as db:
+        return dict(
+            db.execute(
+                "SELECT finding_id, label FROM finding_labels WHERE run_id=?", (run_id,)
+            )
+        )
+
 
 def save(s):
     with closing(connect()) as db, db:

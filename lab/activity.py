@@ -37,7 +37,7 @@ def record(db, key, actor, message, state):
 def begin(key, brief):
     with closing(connect()) as db, db:
         db.execute("INSERT INTO jobs VALUES (?,?,'running')", (key, brief[:90]))
-        record(db, key, "Стенд", "Бриф принят", "running")
+        record(db, key, "FastAPI · SQLite", "Бриф принят · создан журнал запуска", "running")
 
 
 def emit(key, actor, message, state="running"):
