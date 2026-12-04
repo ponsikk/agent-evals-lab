@@ -27,3 +27,4 @@ htmlcov/
 *.sqlite3*
 *.log
 /qdrant_storage/
+/docs
