@@ -1,0 +1,189 @@
+import asyncio
+import json
+import os
+import sys
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from pydantic import BaseModel
+
+from .domain import Budget, Mode, Specification, Work
+from .knowledge import seed
+from .models import chat, structured
+
+
+class EstimateInput(BaseModel):
+    spec: Specification
+    mode: Mode
+
+
+@asynccontextmanager
+async def lifespan(app):
+    for attempt in range(30):
+        try:
+            await asyncio.to_thread(seed)
+            break
+        except Exception:
+            if attempt == 29:
+                raise
+            await asyncio.sleep(1)
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/.well-known/agent-card.json")
+def card(request: Request):
+    return {
+        "protocolVersion": "0.3.0",
+        "name": "Сметчик",
+        "description": "Оценка работ по спецификации",
+        "url": str(request.base_url) + "a2a",
+        "version": "1.0.0",
+        "preferredTransport": "JSONRPC",
+        "capabilities": {"streaming": False},
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json"],
+        "skills": [
+            {
+                "id": "estimate",
+                "name": "Смета",
+                "description": "Оценить трудозатраты проекта",
+                "tags": ["estimate"],
+            }
+        ],
+    }
+
+
+async def estimate(data: EstimateInput):
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "lab.mcp_server"],
+        env={"QDRANT_URL": os.environ["QDRANT_URL"]},
+    )
+    events = []
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer) as mcp,
+    ):
+        await mcp.initialize()
+
+        async def call(name, args):
+            result = await mcp.call_tool(name, args)
+            if result.isError:
+                raise ValueError(f"Ошибка инструмента {name}")
+            value = json.loads(result.content[0].text)
+            events.append({"tool": name, "query": args.get("query"), "output": value})
+            return value
+
+        await call("get_rate_card", {})
+        if data.mode == "demo":
+            rows = []
+            for req in data.spec.requirements:
+                hits = await call("search_similar_work", {"query": req.title})
+                ref = next((item for item in hits if item["id"] == req.key), None)
+                if ref is None:
+                    raise ValueError(f"Не найден учебный аналог {req.key}")
+                rows.append(
+                    Work(
+                        key=req.key,
+                        title=req.title,
+                        manual=ref["manual"],
+                        assisted=ref["assisted"],
+                        basis=f"Учебный аналог {ref['id']}",
+                    )
+                )
+            budget = Budget(rows=rows)
+        else:
+            tools = await mcp.list_tools()
+            search_tool = next(
+                t for t in tools.tools if t.name == "search_similar_work"
+            )
+            choices = chat("WRITER").bind_tools(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": search_tool.name,
+                            "description": search_tool.description,
+                            "parameters": search_tool.inputSchema,
+                        },
+                    }
+                ]
+            )
+            response = await choices.ainvoke(
+                [
+                    (
+                        "system",
+                        "Подбери до пяти поисковых запросов на русском для оценки работ. Используй доступный инструмент, если аналоги помогут.",
+                    ),
+                    ("human", data.spec.model_dump_json()),
+                ]
+            )
+            for choice in response.tool_calls[:5]:
+                if choice["name"] == search_tool.name:
+                    await call(choice["name"], choice["args"])
+            budget = await structured(
+                "WRITER",
+                Budget,
+                "Оцени человеко-часы по каждому ключу требования. Для каждого требования одна строка со своим key. В basis приведи основание и допущение об AI. Аналоги синтетические.",
+                {"spec": data.spec.model_dump(), "sources": events},
+            )
+        required = {r.key for r in data.spec.requirements}
+        if (
+            len(budget.rows) != len(required)
+            or {r.key for r in budget.rows} != required
+        ):
+            raise ValueError("Строки сметы не соответствуют требованиям")
+        totals = await call("calculate_estimate", {"budget": budget.model_dump()})
+    return dict(totals, tools=events)
+
+
+@app.post("/a2a")
+async def rpc(request: Request):
+    body = await request.json()
+    rpc_id = body.get("id")
+
+    def error(code, message):
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": code, "message": message},
+        }
+
+    if body.get("method") != "message/send":
+        return error(-32601, "Method not supported")
+    try:
+        message = body["params"]["message"]
+        data = EstimateInput.model_validate(message["parts"][0]["data"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return error(-32602, "Invalid estimate input")
+    try:
+        result = await estimate(data)
+    except Exception as exc:  # noqa: BLE001 -- convert service failures to JSON-RPC errors
+        return error(-32603, f"Ошибка расчёта ({type(exc).__name__})")
+    artifact = {
+        "artifactId": str(uuid4()),
+        "name": "estimate",
+        "parts": [{"kind": "data", "data": result}],
+    }
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "kind": "task",
+            "id": str(uuid4()),
+            "contextId": message.get("contextId") or str(uuid4()),
+            "status": {"state": "completed"},
+            "artifacts": [artifact],
+        },
+    }

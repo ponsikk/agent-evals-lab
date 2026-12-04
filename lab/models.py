@@ -1,0 +1,35 @@
+import json
+import os
+
+from langchain_openai import ChatOpenAI
+
+
+def ready() -> bool:
+    return all(
+        os.getenv(k) for k in ("MODEL_API_KEY", "WRITER_MODEL", "REVIEWER_MODEL")
+    )
+
+
+def chat(role: str):
+    if not ready():
+        raise ValueError(
+            "Для Live заполните MODEL_API_KEY, WRITER_MODEL и REVIEWER_MODEL."
+        )
+    return ChatOpenAI(
+        model=os.environ[role + "_MODEL"],
+        api_key=os.environ["MODEL_API_KEY"],
+        base_url=os.getenv("MODEL_BASE_URL", "https://openrouter.ai/api/v1"),
+        timeout=60,
+        max_retries=1,
+        temperature=0,
+    )
+
+
+async def structured(role: str, schema, instruction: str, payload: dict):
+    model = chat(role).with_structured_output(schema, method="function_calling")
+    return await model.ainvoke(
+        [
+            ("system", instruction + " Ответ на русском языке."),
+            ("human", json.dumps(payload, ensure_ascii=False)),
+        ]
+    )

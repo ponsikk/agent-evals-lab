@@ -1,0 +1,53 @@
+name: agent-evals-lab
+x-python: &python
+  image: agent-evals-lab:local
+  pull_policy: never
+  restart: unless-stopped
+x-models: &models
+  MODEL_API_KEY: ${MODEL_API_KEY:-}
+  MODEL_BASE_URL: ${MODEL_BASE_URL:-https://openrouter.ai/api/v1}
+  WRITER_MODEL: ${WRITER_MODEL:-}
+  REVIEWER_MODEL: ${REVIEWER_MODEL:-}
+services:
+  web:
+    <<: *python
+    build: .
+    environment:
+      <<: *models
+      ESTIMATOR_URL: http://estimator:8001
+      LAB_DB: /data/runs.sqlite3
+    ports:
+      - "127.0.0.1:${LAB_PORT:-8765}:8000"
+    volumes:
+      - reports:/data
+    depends_on:
+      estimator:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+  estimator:
+    <<: *python
+    command: ["uvicorn", "lab.estimator:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      <<: *models
+      QDRANT_URL: http://qdrant:6333
+    depends_on:
+      - qdrant
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health',timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+  qdrant:
+    image: qdrant/qdrant:v1.13.3
+    restart: unless-stopped
+    volumes:
+      - analogs:/qdrant/storage
+volumes:
+  reports:
+  analogs:
