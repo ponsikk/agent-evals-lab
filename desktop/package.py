@@ -40,6 +40,7 @@ files = [
         "uv.lock",
         ".env.example",
         "README.md",
+        "VACANCIES.md",
     )
 ]
 for folder in ("lab", "tests"):

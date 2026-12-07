@@ -21,13 +21,15 @@ def init():
         """)
 
 
-def record(db, key, actor, message, state):
+def record(db, key, actor, message, state, details=None):
     data = {
         "time": datetime.now(UTC).isoformat(timespec="milliseconds"),
         "actor": actor,
         "message": message,
         "state": state,
     }
+    if details is not None:
+        data["details"] = details
     db.execute(
         "INSERT INTO events(job,payload) VALUES (?,?)",
         (key, json.dumps(data, ensure_ascii=False)),
@@ -37,17 +39,23 @@ def record(db, key, actor, message, state):
 def begin(key, brief):
     with closing(connect()) as db, db:
         db.execute("INSERT INTO jobs VALUES (?,?,'running')", (key, brief[:90]))
-        record(db, key, "FastAPI · SQLite", "Бриф принят · создан журнал запуска", "running")
+        record(
+            db,
+            key,
+            "FastAPI · SQLite",
+            "Бриф принят · создан журнал запуска",
+            "running",
+        )
 
 
-def emit(key, actor, message, state="running"):
+def emit(key, actor, message, state="running", *, details=None):
     if not key:
         return
     with closing(connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT status FROM jobs WHERE id=?", (key,)).fetchone()
         if row and row[0] == "running":
-            record(db, key, actor, message, state)
+            record(db, key, actor, message, state, details)
             if state != "running":
                 db.execute("UPDATE jobs SET status=? WHERE id=?", (state, key))
 

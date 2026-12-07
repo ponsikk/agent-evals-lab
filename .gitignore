@@ -28,3 +28,4 @@ htmlcov/
 *.log
 /qdrant_storage/
 /docs
+VACANCIES.md

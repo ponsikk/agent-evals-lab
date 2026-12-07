@@ -12,16 +12,16 @@ def ready() -> bool:
 
 
 def model_actor(role):
-    host = urlsplit(os.getenv("MODEL_BASE_URL", "https://openrouter.ai/api/v1")).hostname
+    host = urlsplit(
+        os.getenv("MODEL_BASE_URL", "https://openrouter.ai/api/v1")
+    ).hostname
     provider = "OpenRouter" if host == "openrouter.ai" else "LLM API"
     return f"LangChain · {provider} · {os.getenv(role + '_MODEL', role)}"
 
 
 def chat(role: str):
-    if not ready():
-        raise ValueError(
-            "Для Live заполните MODEL_API_KEY, WRITER_MODEL и REVIEWER_MODEL."
-        )
+    if not os.getenv("MODEL_API_KEY") or not os.getenv(role + "_MODEL"):
+        raise ValueError(f"Для Live заполните MODEL_API_KEY и {role}_MODEL.")
     return ChatOpenAI(
         model=os.environ[role + "_MODEL"],
         api_key=os.environ["MODEL_API_KEY"],

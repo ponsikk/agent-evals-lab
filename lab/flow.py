@@ -78,6 +78,7 @@ async def draft(s):
         s["run_id"],
         "Pydantic",
         f"ТЗ соответствует схеме · требований: {len(spec.requirements)}",
+        details=spec.model_dump(),
     )
     keys = [r.key for r in spec.requirements]
     if len(keys) != len(set(keys)):
@@ -205,6 +206,7 @@ async def price(s):
             s["run_id"],
             "A2A · Task / Artifact",
             f"Смета получена · {estimate['assisted_rub']} ₽ с AI",
+            details={"contextId": task["contextId"], "taskId": task["id"], "artifactId": artifact["artifactId"]},
         )
     return {
         "estimate": estimate,

@@ -17,6 +17,17 @@ source.onmessage = (event) => {
   actor.textContent = item.actor;
   const detail = document.createElement('span');
   detail.textContent = item.message;
+  if (item.details !== undefined) {
+    const box = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Результат вызова';
+    const pre = document.createElement('pre');
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.style.overflowWrap = 'anywhere';
+    pre.textContent = JSON.stringify(item.details, null, 2);
+    box.append(summary, pre);
+    detail.append(box);
+  }
   li.append(time, actor, detail);
   timeline.append(li);
   current.textContent = item.message;

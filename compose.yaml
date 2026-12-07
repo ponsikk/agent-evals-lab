@@ -16,6 +16,7 @@ services:
     environment:
       <<: *models
       SECOND_REVIEWER_MODEL: ${SECOND_REVIEWER_MODEL:-}
+      QDRANT_URL: http://qdrant:6333
       ESTIMATOR_URL: http://estimator:8001
       LAB_DB: /data/runs.sqlite3
     ports:

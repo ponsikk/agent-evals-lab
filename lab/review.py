@@ -91,7 +91,10 @@ async def assess(state, slot):
             activity.emit(state["run_id"], model, "Независимая проверка не выполнена")
             raise
     activity.emit(
-        state["run_id"], model, f"Замечаний: {len(result.issues)} · {result.summary}"
+        state["run_id"],
+        model,
+        f"Замечаний: {len(result.issues)} · {result.summary}",
+        details=result.model_dump(),
     )
     return {slot: dict(model=model, **result.model_dump())}
 
@@ -139,7 +142,14 @@ async def peer_check(state, slot):
                 state["run_id"], reviewer["model"], "Перекрёстная проверка не выполнена"
             )
             raise
-    return {slot + "_votes": [v.model_dump() for v in votes]}
+    checked = [v.model_dump() for v in votes]
+    activity.emit(
+        state["run_id"],
+        reviewer["model"],
+        "Получены решения по замечаниям",
+        details=checked,
+    )
+    return {slot + "_votes": checked}
 
 
 def reconcile(state):

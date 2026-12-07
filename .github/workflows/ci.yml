@@ -1,0 +1,65 @@
+name: Lab checks and desktop build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      live_semantic:
+        description: Run four paid review calls on the synthetic benchmark
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait
+      - name: Exercise graph, A2A, retrieval and semantic scoring
+        run: docker compose exec -T -e QDRANT_URL=http://qdrant:6333 web python -m unittest discover -s tests -p 'test_*.py' -v
+      - if: always()
+        run: docker compose down -v
+
+  semantic:
+    needs: checks
+    if: (github.event_name == 'workflow_dispatch' && inputs.live_semantic) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RUN_LIVE_SEMANTIC == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build web
+      - name: Grade the review model
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          REVIEWER_MODEL: ${{ vars.REVIEWER_MODEL }}
+        run: |
+          test -n "$MODEL_API_KEY" && test -n "$REVIEWER_MODEL" || { echo "Configure MODEL_API_KEY and REVIEWER_MODEL"; exit 1; }
+          docker compose run --no-deps --rm -T web python -m lab.semantic > semantic-report.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-report
+          path: semantic-report.json
+
+  desktop:
+    needs: checks
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --python 3.12 --group desktop --group desktop-build
+      - run: .venv/Scripts/python.exe desktop/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentEvalsLab-Windows-x64
+          path: dist/AgentEvalsLab-Windows-x64.zip
+          if-no-files-found: error

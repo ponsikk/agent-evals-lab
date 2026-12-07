@@ -104,8 +104,13 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
             value = json.loads(result.content[0].text)
             if name == "search_similar_work":
                 activity.emit(
-                    context_id, "Qdrant", f"Поиск вернул аналогов: {len(value)}"
+                    context_id,
+                    "Qdrant",
+                    f"Поиск вернул аналогов: {len(value)}",
+                    details=value,
                 )
+            if name != "search_similar_work":
+                activity.emit(context_id, "MCP", name + " · результат", details=value)
             events.append({"tool": name, "query": args.get("query"), "output": value})
             return value
 
@@ -167,6 +172,12 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
                     ("human", data.spec.model_dump_json()),
                 ]
             )
+            activity.emit(
+                context_id,
+                model_actor("WRITER"),
+                "Предложенные вызовы инструментов",
+                details=response.tool_calls,
+            )
             for choice in response.tool_calls[:5]:
                 if choice["name"] == search_tool.name:
                     await call(choice["name"], choice["args"])
@@ -185,6 +196,12 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
                     "corrections": data.corrections,
                 },
             )
+        activity.emit(
+            context_id,
+            "Сметчик",
+            "Получены часы по строкам",
+            details=budget.model_dump(),
+        )
         totals = await call("calculate_estimate", {"budget": budget.model_dump()})
     return dict(totals, tools=events)
 

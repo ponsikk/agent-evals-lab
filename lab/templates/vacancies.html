@@ -1,0 +1,25 @@
+{% extends "layout.html" %}{% block content %}
+<h1>Агент-вакансии</h1>
+<section><h2>Поиск в RVC</h2>
+<form method="post" action="/vacancies/search">
+<label for="query">Специальность</label><input id="query" name="query" required minlength="2" maxlength="500" value="{{ query|default('Python backend engineer') }}">
+<label for="country">Страна вакансии, например DE. Пусто — Worldwide Remote</label><input id="country" name="country" maxlength="2" value="{{ country|default('') }}">
+<button>Найти вакансии</button></form>{% if note %}<p>{{ note }}</p>{% endif %}
+{% for card in cards %}<p><b>{{ card.title }}</b> · {{ card.company }}<br><a href="{{ card.url }}" target="_blank" rel="noreferrer">Карточка RVC ↗</a> · <a href="/vacancies?ref={{ card.url|urlencode }}&amp;title={{ card.title|urlencode }}#analyze">Подготовить отклик</a></p>{% endfor %}
+</section>
+<details><summary>Эталонное резюме · факты опыта</summary><form method="post" action="/vacancies/profile">
+<label>Сохранённые факты для следующих откликов<textarea required name="facts" rows="8" maxlength="16000">{{ profile_facts }}</textarea></label>
+<button>Сохранить эталон на этом компьютере</button></form></details>
+<section id="analyze"><h2>Разобрать вакансию</h2>
+<p>Вставьте полное описание, доступное вам, и факты из резюме без контактов. В Live эти тексты получат автор и ревьюер через настроенный API моделей.</p>
+<form method="post" action="/vacancies/analyze"><input type="hidden" name="mode" value="live">
+<label>Источник<select name="source"><option value="manual">Текст вакансии или поста Telegram</option><option value="rvc" {% if ref %}selected{% endif %}>Карточка RVC</option><option value="telegram">JSON сообщения Telegram Desktop</option></select></label>
+<label>Название вакансии<input name="title" value="{{ title|default('') }}" maxlength="200"></label>
+<label>Ссылка на источник<input name="ref" value="{{ ref|default('') }}" maxlength="2000"></label>
+<label>Описание или JSON одного сообщения<textarea required name="text" rows="5" maxlength="35000"></textarea></label>
+<label>Факты из вашего резюме, по одному в строке<textarea required name="facts" rows="5" maxlength="16000">{{ profile_facts }}</textarea></label>
+<label>Язык документов<select name="language"><option value="auto">Определить по вакансии</option><option value="ru">Русский</option><option value="en">English</option></select></label>
+<button {% if not live %}disabled{% endif %}>Запустить Live-анализ</button></form></section>
+<section><h2>Учебная вакансия</h2><p>{{ demo_job }}</p><form method="post" action="/vacancies/analyze"><input type="hidden" name="mode" value="demo"><button>Проверить на демо-резюме без вызовов LLM</button></form></section>
+{% if recent %}<section><h2>Последние разборы</h2>{% for id,title in recent %}<a class="entry" href="/vacancies/{{ id }}">{{ title }}</a>{% endfor %}</section>{% endif %}
+{% endblock %}

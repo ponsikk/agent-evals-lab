@@ -1,0 +1,13 @@
+{% extends "layout.html" %}{% block content %}
+<a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
+<details><summary>Исходная вакансия и факты</summary><p>{{ s.ref }}</p><p style="white-space:pre-line">{{ s.text }}</p>{% for key, fact in s.facts.items() %}<p>{{ key }} · {{ fact }}</p>{% endfor %}</details>
+<section><h2>Совпадения и пробелы</h2>
+{% for m in s.draft.matches %}<p><strong>{{ {'matched':'Подтверждено','partial':'Частично','gap':'Нет данных'}[m.status] }}</strong> · {{ s.criteria[m.index-1] if 1 <= m.index <= s.criteria|length else 'Неизвестный критерий' }}<br>{{ m.explanation }}
+{% for f in m.facts %}<small>{{ f }} · {{ s.facts.get(f,'ID не найден') }}</small>{% endfor %}</p>{% endfor %}
+<details><summary>Источники совпадений · Qdrant и граф</summary>{% for item in s.retrieval %}<p>{{ s.criteria[loop.index0] }}<small>Векторный поиск · {{ item.vector|join(', ') }}</small>{% for f,entities in item.graph.items() %}<small>Требование → {{ entities|join(', ') }} → {{ f }}</small>{% endfor %}<small>Общий рейтинг · {{ item.fused|join(', ') }}</small></p>{% endfor %}</details></section>
+<section><h2>Раздел опыта резюме</h2><p style="white-space:pre-line">{{ s.draft.resume }}</p>
+<h2>Сопроводительное письмо</h2><p style="white-space:pre-line">{{ s.draft.letter }}</p>
+{% if s.issues %}<h2>Замечания к комплекту</h2>{% for issue in s.issues %}<p>{{ issue }}</p>{% endfor %}
+{% elif s.approved %}<div class="actions"><a href="/vacancies/{{ s.id }}/export/resume">Скачать опыт · MD</a><a href="/vacancies/{{ s.id }}/export/letter">Скачать письмо · MD</a></div>
+{% else %}<form method="post" action="/vacancies/{{ s.id }}/approve"><button>Проверил текст · разрешить экспорт</button></form>{% endif %}</section>
+{% endblock %}

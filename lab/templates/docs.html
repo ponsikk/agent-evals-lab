@@ -14,12 +14,15 @@
 </head>
 <body>
   <nav aria-label="Навигация"><a id="return-to-lab" href="/">← Назад в лабораторию</a></nav>
-  <iframe title="Документация API Swagger UI" src="/docs/swagger"></iframe>
+  <iframe title="Документация API Swagger UI" id="swagger-frame"></iframe>
   <script>
+    window.addEventListener('load', () => {
+      document.getElementById('swagger-frame').src = '/docs/swagger';
+    });
     const link = document.getElementById('return-to-lab');
     if (document.referrer) {
       const source = new URL(document.referrer);
-      if (source.origin === location.origin && (source.pathname === '/' || source.pathname.startsWith('/runs/'))) {
+      if (source.origin === location.origin && (source.pathname === '/' || source.pathname.startsWith('/runs/') || /^\/(vacancies|semantic)(\/|$)/.test(source.pathname))) {
         link.href = source.href;
       }
     }

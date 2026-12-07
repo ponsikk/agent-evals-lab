@@ -1,0 +1,14 @@
+{% extends "layout.html" %}{% block title %}Смысловой тест ТЗ{% endblock %}{% block content %}
+<a href="/">← На стенд</a><h1>Смысловой тест ТЗ</h1>
+<p>{{ report.brief if report else brief }}</p>
+{% if report %}<h2>{{ report.passed }} / {{ report.total }} проверок пройдено</h2>
+<p>{{ report.model }} · {{ report.created }} · {{ report.suite }} · <a href="/api/semantic/{{ report.id }}">Результаты в JSON</a></p>
+{% for case in report.cases %}<section><h2>ТЗ {{ case.id }} · {{ case.seconds }} с</h2><p style="white-space: pre-line">{{ case.document }}</p>
+{% if case.error %}<p class="error">Вызов или разбор ответа завершился ошибкой · {{ case.error }}</p>{% endif %}
+{% for row in case.rows %}<p><b class="{{ 'good' if row.ok else 'error' }}">{{ 'PASS' if row.ok else 'FAIL' }}</b> · {{ row.criterion }} · ожидалось «{{ labels[row.expected] }}», судья «{{ labels[row.status] }}».<small>{{ row.reason }} {% if row.quote %}«{{ row.quote }}»{% endif %}{% if not row.evidence_ok %} · Цитата не прошла проверку{% endif %}</small></p>{% endfor %}</section>{% endfor %}
+{% else %}<p>Один бриф, четыре версии ТЗ, два независимых критерия. Для каждого документа ревьюер получает отдельный запрос. После ответа стенд сверяет вердикты с эталоном и проверяет цитаты.</p>
+{% for id, document, targets in cases %}<details><summary>ТЗ {{ id }}</summary><p style="white-space: pre-line">{{ document }}</p></details>{% endfor %}
+<form method="post" action="/semantic" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Ревьюер проверяет документы…'"><button {% if not ready %}disabled{% endif %}>Проверить четыре ТЗ · Live</button></form>
+<p>{{ model or 'Укажите REVIEWER_MODEL в .env' }} · до четырёх логических вызовов через провайдера</p>
+{% if latest %}<a href="/semantic/{{ latest }}">Открыть последний результат</a>{% endif %}
+{% endif %}{% endblock %}

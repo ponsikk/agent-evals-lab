@@ -8,7 +8,7 @@
 {% if s.estimate_status == "rejected" %}<p class="error"><b>Смета отклонена.</b> Лимит пересчёта исчерпан. Суммы ниже приведены для разбора.</p>{% endif %}
 {% for e in s.history if e.stage == 'Eval сметы' %}
 <details {% if e.status != 'accepted' %}open{% endif %}><summary>Попытка {{ loop.index }} · {{ e.decision }}</summary>
-<small>A2A · {{ e.task }}</small>
+<small>Сметчик вернул смету по A2A · задача {{ e.task }}</small>
 {% for c in e.checks %}<p><b class="{{ 'good' if c.ok else 'error' }}">{{ 'PASS' if c.ok else 'FAIL' }}</b> · {{ c.name }}{% if c.missing %} · пропущены {{ c.missing|join(', ') }}{% endif %}{% if c.extra %} · лишние {{ c.extra|join(', ') }}{% endif %}{% if c.duplicate %} · повторы {{ c.duplicate|join(', ') }}{% endif %}</p>{% endfor %}
 </details>{% endfor %}</section>{% endif %}
 <section><h2>Итог ревью</h2>
@@ -29,7 +29,12 @@
 {% if s.comparison %}<section><h2>Изменение сметы · {{ '%+d'|format(s.comparison.delta) }} ₽</h2><a href="/runs/{{ s.comparison.previous }}">Предыдущая версия</a>{% for r in s.comparison.rows %}<p>{{ r.change }} · {{ r.title }} · {{ '%+d'|format(r.delta) }} ₽</p>{% endfor %}</section>{% endif %}
 <section><h2>Смета</h2><div class="scroll"><table><thead><tr><th>Работа</th><th>Вручную, ч</th><th>С AI, ч</th><th>С AI, ₽</th></tr></thead><tbody>
 {% for r in s.estimate.rows %}<tr><td>{{ r.title }}<details><summary>Основание</summary><small>{{ r.basis }}</small></details></td><td>{{ r.manual }}</td><td>{{ r.assisted }}</td><td>{{ r.assisted_rub }}</td></tr>{% endfor %}
-</tbody></table></div><p>Вручную <b>{{ s.estimate.manual_rub }} ₽</b> · С AI <b>{{ s.estimate.assisted_rub }} ₽</b> · Учебная ставка 1 500 ₽/ч</p></section>
+</tbody>
+<tfoot><tr><th scope="row">Итого</th>
+<td><strong>{{ s.estimate.rows|sum(attribute='manual') }}</strong></td>
+<td><strong>{{ s.estimate.rows|sum(attribute='assisted') }}</strong></td>
+<td><strong>{{ "{:,}".format(s.estimate.rows|sum(attribute='assisted_rub'))|replace(",", " ") }}</strong></td>
+</tr></tfoot></table></div><p>Вручную <b>{{ s.estimate.manual_rub }} ₽</b> · С AI <b>{{ s.estimate.assisted_rub }} ₽</b> · Учебная ставка 1 500 ₽/ч</p></section>
 <section><details><summary>Какие аналоги нашёл Qdrant для последней сметы</summary>
 <p>Учебный каталог заполняется при старте сметчика. Источники — 7 примеров бронирования и 24 карточки работ. Поиск сравнивает векторы из хешей слов и отдаёт до трёх карточек на запрос. Оценка сходства помогает понять порядок выдачи.</p>
 {% for search in s.estimate.tools if search.tool == 'search_similar_work' %}

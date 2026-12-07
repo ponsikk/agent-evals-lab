@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from . import activity, storage
+from . import activity, semantic, storage, vacancies
 from .compare import compare
 from .domain import BASE, CHANGE, RECOVERY, Mode, Policy, demo_keys
 from .finding_eval import LABELS, final_review_eval, finding_id
@@ -26,6 +26,7 @@ from .reports import markdown
 @asynccontextmanager
 async def lifespan(app):
     storage.init()
+    vacancies.init()
     activity.init()
     for key, _, _ in activity.unfinished():
         if storage.get(key):
@@ -38,6 +39,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Agent Evals Lab", docs_url="/docs/swagger", lifespan=lifespan)
+app.include_router(vacancies.router)
 templates = Jinja2Templates(directory="lab/templates")
 app.mount("/static", StaticFiles(directory="lab/static"), name="static")
 
@@ -52,6 +54,47 @@ class RunInput(BaseModel):
 @app.get("/docs", include_in_schema=False)
 def documentation(request: Request):
     return templates.TemplateResponse(request=request, name="docs.html")
+
+
+@app.get("/semantic")
+def semantic_index(request: Request):
+    return templates.TemplateResponse(
+        request=request,
+        name="semantic.html",
+        context={
+            "brief": semantic.BRIEF,
+            "cases": semantic.CASES,
+            "model": os.getenv("REVIEWER_MODEL"),
+            "ready": bool(os.getenv("MODEL_API_KEY") and os.getenv("REVIEWER_MODEL")),
+            "latest": storage.latest_semantic_id(),
+        },
+    )
+
+
+@app.post("/semantic")
+async def semantic_start():
+    if not os.getenv("MODEL_API_KEY") or not os.getenv("REVIEWER_MODEL"):
+        raise HTTPException(409, "Для теста нужны MODEL_API_KEY и REVIEWER_MODEL")
+    report = await semantic.run_suite()
+    storage.save_semantic(report)
+    return RedirectResponse("/semantic/" + report["id"], status_code=303)
+
+
+@app.get("/api/semantic/{key}")
+def semantic_result(key: str):
+    report = storage.get_semantic(key)
+    if report is None:
+        raise HTTPException(404)
+    return report
+
+
+@app.get("/semantic/{key}")
+def semantic_report(request: Request, key: str):
+    return templates.TemplateResponse(
+        request=request,
+        name="semantic.html",
+        context={"report": semantic_result(key), "labels": semantic.LABELS},
+    )
 
 
 @app.get("/health")
