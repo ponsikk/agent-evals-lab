@@ -11,6 +11,9 @@ CHANGE = (
 )
 
 
+RECOVERY = "Нужен сервис для брони переговорок. Один слот может занять только один сотрудник. При повторном нажатии после потери ответа покажите ту же бронь."
+
+
 class Requirement(BaseModel):
     key: str = Field(min_length=1)
     title: str = Field(min_length=1)
@@ -83,8 +86,8 @@ CATALOG = {
 
 
 def demo_keys(brief: str) -> list[str]:
-    if brief not in (BASE, CHANGE):
+    if brief not in (BASE, CHANGE, RECOVERY):
         raise ValueError(
-            "Демо поддерживает два учебных брифа. Для своего текста выберите Live."
+            "Демо поддерживает учебные брифы из списка. Для своего текста выберите Live."
         )
     return list(CATALOG) if brief == CHANGE else list(CATALOG)[:5]

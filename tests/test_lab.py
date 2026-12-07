@@ -50,6 +50,28 @@ class Acceptance(unittest.TestCase):
                     run["estimate"]["rows"][0]["assisted_rub"] += 1
                     self.assertFalse(evaluate(run)[0]["ok"])
 
+    def test_a2a_repair_through_form(self):
+        response = self.client.post(
+            "/start", data={"mode": "demo", "fixture": "recovery", "policy": "staged"}
+        )
+        self.assertEqual(response.status_code, 303, response.text)
+        page = response.headers["location"]
+        run = self.client.get("/api" + page).json()
+        tasks = [e for e in run["history"] if e["stage"] == "Расчёт сметы"]
+        audits = [e for e in run["history"] if e["stage"] == "Eval сметы"]
+        self.assertEqual([e["status"] for e in audits], ["retry", "accepted"])
+        self.assertTrue(audits[0]["checks"][0]["ok"])
+        self.assertEqual(audits[0]["checks"][1]["missing"], ["qa"])
+        self.assertEqual(tasks[1]["referenced_tasks"], [tasks[0]["task"]])
+        self.assertNotEqual(tasks[0]["task"], tasks[1]["task"])
+        self.assertIn("qa", tasks[1]["corrections"][0])
+        self.assertEqual(tasks[0]["requirement_keys"], tasks[1]["requirement_keys"])
+        self.assertEqual(run["estimate"]["assisted_rub"], 18000)
+        html = self.client.get(page).text
+        self.assertIn("Попытка 2", html)
+        self.assertIn("пропущены qa", html)
+        self.assertIn("Какие аналоги нашёл Qdrant", html)
+
     def test_revision(self):
         old = self.client.post("/api/runs", json={"brief": BASE}).json()
         result = self.client.post(

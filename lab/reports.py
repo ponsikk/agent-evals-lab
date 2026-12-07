@@ -10,6 +10,8 @@ def markdown(s, kind):
         f"Запуск {s['run_id']} · {s['mode']} / {s['policy']}",
         "",
     ]
+    if s.get("estimate_status") == "rejected":
+        lines += ["**Смета отклонена после проверки. Суммы приведены для разбора.**", ""]
     if kind == "spec":
         lines += ["## Бриф", s["brief"], "", "## Требования"]
         for r in s["spec"]["requirements"]:

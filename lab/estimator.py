@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import activity
 from .domain import Budget, Mode, Specification, Work
@@ -19,6 +19,8 @@ from .models import chat, model_actor, structured
 class EstimateInput(BaseModel):
     spec: Specification
     mode: Mode
+    corrections: list[str] = Field(default_factory=list)
+    demo_omit_row: bool = False
 
 
 @asynccontextmanager
@@ -126,6 +128,13 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
                         basis=f"Учебный аналог {ref['id']}",
                     )
                 )
+            if data.demo_omit_row and len(rows) > 1:
+                activity.emit(
+                    context_id,
+                    "Демо",
+                    "Учебный дефект · сметчик пропускает последнюю строку",
+                )
+                rows.pop()
             budget = Budget(rows=rows)
         else:
             tools = await mcp.list_tools()
@@ -170,19 +179,12 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
                 "WRITER",
                 Budget,
                 "По каждому требованию оцени два сценария с одинаковыми критериями приёмки: manual — часы работы человека вручную, assisted — часы участия человека при работе с AI, включая проверку результата. Покажи предположения и причину различия часов. Ставку предоставляет get_rate_card, итог в рублях рассчитывает calculate_estimate. Для каждого требования одна строка со своим key. В basis приведи основание и допущение об AI. Аналоги синтетические.",
-                {"spec": data.spec.model_dump(), "sources": events},
+                {
+                    "spec": data.spec.model_dump(),
+                    "sources": events,
+                    "corrections": data.corrections,
+                },
             )
-        required = {r.key for r in data.spec.requirements}
-        if (
-            len(budget.rows) != len(required)
-            or {r.key for r in budget.rows} != required
-        ):
-            raise ValueError("Строки сметы не соответствуют требованиям")
-        activity.emit(
-            context_id,
-            "Python",
-            "Проверили соответствие ключей строк сметы требованиям",
-        )
         totals = await call("calculate_estimate", {"budget": budget.model_dump()})
     return dict(totals, tools=events)
 

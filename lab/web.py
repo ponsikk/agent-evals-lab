@@ -16,8 +16,7 @@ from pydantic import BaseModel, Field
 
 from . import activity, storage
 from .compare import compare
-from .domain import BASE, CHANGE, Mode, Policy, demo_keys
-from .evaluation import evaluate
+from .domain import BASE, CHANGE, RECOVERY, Mode, Policy, demo_keys
 from .finding_eval import LABELS, final_review_eval, finding_id
 from .flow import workflow
 from .models import ready
@@ -72,6 +71,7 @@ def home(request: Request, previous: str | None = None):
             "live": ready(),
             "base": BASE,
             "changed": CHANGE,
+            "recovery": RECOVERY,
             "parent": parent,
         },
     )
@@ -111,10 +111,8 @@ async def execute(data, parent, key):
             502,
             "Ошибка выполнения. Проверьте доступность сметчика, провайдера и поддержку tool calling моделями.",
         ) from exc
-    activity.emit(key, "Evals", "Проверяем требования и арифметику сметы")
     s.update(
         review_eval=final_review_eval(s),
-        checks=evaluate(s),
         created=datetime.now(UTC).isoformat(timespec="microseconds"),
         seconds=round(monotonic() - started, 2),
         writer=os.getenv("WRITER_MODEL") if data.mode == "live" else "Сценарный автор",
@@ -216,7 +214,7 @@ async def start(
 ):
     try:
         source = (
-            (CHANGE if fixture == "changed" else BASE)
+            {"base": BASE, "changed": CHANGE, "recovery": RECOVERY}.get(fixture, BASE)
             if mode == "demo"
             else brief.strip()
         )
@@ -247,6 +245,7 @@ async def start(
                 "parent": storage.get(previous) if previous else None,
                 "base": BASE,
                 "changed": CHANGE,
+                "recovery": RECOVERY,
                 "brief": brief,
             },
         )

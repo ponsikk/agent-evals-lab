@@ -3,8 +3,16 @@
 <p>{{ s.writer }} · {{ s.reviewer }} · {{ s.policy }} · {{ s.seconds }} с</p>
 
 <div class="actions">{% if has_activity %}<a href="/runs/{{ s.run_id }}/activity">Журнал событий</a>{% endif %}<a href="/?previous={{ s.run_id }}">Новая версия →</a><a href="/runs/{{ s.run_id }}/spec.md">Скачать ТЗ и смету ↓</a><a href="/runs/{{ s.run_id }}/audit.md">Скачать протокол ↓</a></div>
+{% if s.estimate_status %}
+<section><h2>Проверка ответа сметчика</h2>
+{% if s.estimate_status == "rejected" %}<p class="error"><b>Смета отклонена.</b> Лимит пересчёта исчерпан. Суммы ниже приведены для разбора.</p>{% endif %}
+{% for e in s.history if e.stage == 'Eval сметы' %}
+<details {% if e.status != 'accepted' %}open{% endif %}><summary>Попытка {{ loop.index }} · {{ e.decision }}</summary>
+<small>A2A · {{ e.task }}</small>
+{% for c in e.checks %}<p><b class="{{ 'good' if c.ok else 'error' }}">{{ 'PASS' if c.ok else 'FAIL' }}</b> · {{ c.name }}{% if c.missing %} · пропущены {{ c.missing|join(', ') }}{% endif %}{% if c.extra %} · лишние {{ c.extra|join(', ') }}{% endif %}{% if c.duplicate %} · повторы {{ c.duplicate|join(', ') }}{% endif %}</p>{% endfor %}
+</details>{% endfor %}</section>{% endif %}
 <section><h2>Итог ревью</h2>
-{% if s.review_eval is none %}<p>В этом режиме финальное ревью пропущено.</p>
+{% if s.review_eval is none %}<p>Финальное ревью текущей сметы не проводилось.</p>
 {% elif not s.review_eval['items'] %}<p>Финальные ревьюеры не указали замечаний.</p>
 {% else %}<p>{% for key, count in s.review_eval.counts.items() %}{{ labels[key] }} · <b>{{ count }}</b>{{ ' / ' if not loop.last }}{% endfor %}</p>
 <p>В первую группу попадают замечания, с которыми согласился второй ревьюер и для которых найдена цитата в документе. Окончательное решение принимает человек.</p>
@@ -22,8 +30,14 @@
 <section><h2>Смета</h2><div class="scroll"><table><thead><tr><th>Работа</th><th>Вручную, ч</th><th>С AI, ч</th><th>С AI, ₽</th></tr></thead><tbody>
 {% for r in s.estimate.rows %}<tr><td>{{ r.title }}<details><summary>Основание</summary><small>{{ r.basis }}</small></details></td><td>{{ r.manual }}</td><td>{{ r.assisted }}</td><td>{{ r.assisted_rub }}</td></tr>{% endfor %}
 </tbody></table></div><p>Вручную <b>{{ s.estimate.manual_rub }} ₽</b> · С AI <b>{{ s.estimate.assisted_rub }} ₽</b> · Учебная ставка 1 500 ₽/ч</p></section>
+<section><details><summary>Какие аналоги нашёл Qdrant для последней сметы</summary>
+<p>Учебный каталог заполняется при старте сметчика. Источники — 7 примеров бронирования и 24 карточки работ. Поиск сравнивает векторы из хешей слов и отдаёт до трёх карточек на запрос. Оценка сходства помогает понять порядок выдачи.</p>
+{% for search in s.estimate.tools if search.tool == 'search_similar_work' %}
+<p><b>{{ search.query }}</b></p>
+<ul>{% for hit in search.output %}<li>{{ hit.title }} · {{ hit.id }} · {{ hit.domain }} · сходство {{ hit.score }}<small>{{ hit.scope }} · вручную {{ hit.manual }} ч, с AI {{ hit.assisted }} ч</small></li>{% else %}<li>Ничего не найдено</li>{% endfor %}</ul>
+{% else %}<p>Поисковые запросы для этой сметы не выполнялись.</p>{% endfor %}</details></section>
 <div class="grid"><section><h2>Проверки</h2>{% for c in s.checks %}<p><b class="{{ 'good' if c.ok else 'error' }}">{{ 'PASS' if c.ok else 'FAIL' }}</b> · {{ c.name }} {% if c.missing %}({{ c.missing|join(', ') }}){% endif %}</p>{% endfor %}
-<details><summary>Ход выполнения и исходные отзывы</summary><ol>{% for e in s.history %}<li>{{ e.stage }}{% if e.task %}<small>A2A · задача сметчика {{ e.task }}</small>{% endif %}{% if e.tools %}<details><summary>Вызовы MCP ({{ e.tools|length }})</summary><ul>{% for t in e.tools %}<li>{{ t.name }}{% if t.query %} · {{ t.query }}{% endif %}</li>{% endfor %}</ul></details>{% endif %}{% if e.assessments %}<p><b>{{ e.decision }}</b></p>{% for a in e.assessments %}<p><b>{{ a.model }}</b> · замечаний: {{ a.issues|length }}<br>{{ a.summary }}</p>{% endfor %}{% for f in e.findings %}<p>{{ f.author }} · {{ f.issue }}{% if f.peer %}<br>{{ f.peer }} · {{ "подтверждает" if f.verdict=="confirm" else "оспаривает" }}: {{ f.reason }}{% endif %}</p>{% endfor %}{% elif e.issues %}{% for i in e.issues %}<small>{{ i }}</small>{% endfor %}{% endif %}</li>{% endfor %}</ol></details></section>
+<details><summary>Ход выполнения и исходные отзывы</summary><ol>{% for e in s.history %}<li>{{ e.stage }}{% if e.coverage %}<small>Эталон демо · {{ 'PASS' if e.coverage.ok else 'FAIL · пропущено ' ~ e.coverage.missing|join(', ') }}</small>{% endif %}{% if e.referenced_tasks %}<small>Исправление задачи {{ e.referenced_tasks|join(', ') }}</small>{% endif %}{% if e.task %}<small>A2A · задача сметчика {{ e.task }}</small>{% endif %}{% if e.tools %}<details><summary>Вызовы MCP ({{ e.tools|length }})</summary><ul>{% for t in e.tools %}<li>{{ t.name }}{% if t.query %} · {{ t.query }}{% endif %}</li>{% endfor %}</ul></details>{% endif %}{% if e.assessments %}<p><b>{{ e.decision }}</b></p>{% for a in e.assessments %}<p><b>{{ a.model }}</b> · замечаний: {{ a.issues|length }}<br>{{ a.summary }}</p>{% endfor %}{% for f in e.findings %}<p>{{ f.author }} · {{ f.issue }}{% if f.peer %}<br>{{ f.peer }} · {{ "подтверждает" if f.verdict=="confirm" else "оспаривает" }}: {{ f.reason }}{% endif %}</p>{% endfor %}{% elif e.issues %}{% for i in e.issues %}<small>{{ i }}</small>{% endfor %}{% endif %}</li>{% endfor %}</ol></details></section>
 <section><details><summary>Критерии приёмки и открытые вопросы</summary>{% for r in s.spec.requirements %}<p><b>{{ r.title }}</b><br>{{ r.acceptance }}</p>{% endfor %}
 {% if s.spec.questions %}<h2>Открытые вопросы</h2>{% for q in s.spec.questions %}<p>{{ q }}</p>{% endfor %}{% endif %}</details></section></div>
 {% endblock %}

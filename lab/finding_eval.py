@@ -71,6 +71,8 @@ def evaluate_findings(findings, artifact):
 
 
 def final_review_eval(state):
+    if state.get("estimate_status") == "rejected":
+        return None
     final = next(
         (e for e in reversed(state["history"]) if e["stage"] == "Проверка сметы и ТЗ"),
         None,
