@@ -11,6 +11,10 @@ on:
         description: Run four paid review calls on the synthetic benchmark
         type: boolean
         default: false
+      live_vacancy_evals:
+        description: Run paid DeepEval checks on synthetic vacancy adaptations
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +51,29 @@ jobs:
         with:
           name: semantic-report
           path: semantic-report.json
+
+  vacancy-evals:
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' && inputs.live_vacancy_evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build vacancy-evals
+      - name: Evaluate synthetic vacancy adaptations with DeepEval
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          WRITER_MODEL: ${{ vars.WRITER_MODEL }}
+          REVIEWER_MODEL: ${{ vars.REVIEWER_MODEL }}
+          EVAL_JUDGE_MODEL: ${{ vars.EVAL_JUDGE_MODEL }}
+        run: docker compose run --rm -T vacancy-evals > vacancy-deepeval.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vacancy-deepeval
+          path: vacancy-deepeval.json
+      - if: always()
+        run: docker compose --profile evals down -v
 
   desktop:
     needs: checks

@@ -12,6 +12,11 @@ ALIASES = {
     "FastAPI": ("fastapi",),
     "Qdrant": ("qdrant",),
     "A2A": ("a2a",),
+    "Взаимодействие агентов": (
+        "multi-agent", "multi agent", "multiagent", "мультиагентный",
+        "мультиагентные", "мультиагентных", "многоагентный",
+        "многоагентные", "взаимодействие двух агентов", "взаимодействие агентов"
+    ),
     "Neo4j": ("neo4j",),
     "LangGraph": ("langgraph",),
     "MCP": ("mcp",),
@@ -26,7 +31,10 @@ MENTIONS = re.compile(
 
 
 def entities(text):
-    return {CANONICAL[m.group().lower()] for m in MENTIONS.finditer(text)}
+    found = {CANONICAL[m.group().lower()] for m in MENTIONS.finditer(text)}
+    if "A2A" in found:
+        found.add("Взаимодействие агентов")
+    return found
 
 
 def evidence_paths(facts, criteria, vector_lists):

@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Reque
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from . import activity, storage, vacancy_activity, vacancy_evals
+from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_facts
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, invalid_evidence_matches, workflow
 from .vacancy_links import read_vacancy_link
 from .vacancy_sources import rvc_link, rvc_search, telegram_message
@@ -30,6 +30,7 @@ def init():
             id INTEGER PRIMARY KEY CHECK (id=1), document BLOB NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS vacancy_reports (
             id TEXT PRIMARY KEY, title TEXT NOT NULL, report TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0)""")
+        vacancy_facts.init(db)
 
 
 def home(request, **extra):
@@ -67,8 +68,10 @@ def fact_lines(text):
 
 @router.post("/profile")
 def save_profile(facts: Annotated[str, Form(max_length=16000)]):
-    cleaned = "\n".join(fact_lines(facts))
+    lines = fact_lines(facts)
+    cleaned = "\n".join(lines)
     with closing(storage.connect()) as db, db:
+        vacancy_facts.snapshot(db, lines)
         db.execute(
             """INSERT INTO vacancy_profile(id,facts) VALUES(1,?)
                       ON CONFLICT(id) DO UPDATE SET facts=excluded.facts""",
@@ -255,7 +258,7 @@ def show_activity(request: Request, key: str):
 
 
 async def analyze_and_save(key, text, lines, mode, language, title, source, ref, action, benchmark=False):
-    state = await workflow.ainvoke(
+    inputs = (
         vacancy_evals.benchmark_input(mode)
         if benchmark
         else {
@@ -265,6 +268,13 @@ async def analyze_and_save(key, text, lines, mode, language, title, source, ref,
             "language": language,
         }
     )
+    if mode == "live" and not benchmark:
+        with closing(storage.connect()) as db, db:
+            inputs["fact_snapshot"] = vacancy_facts.snapshot(db, lines)
+        vacancy_activity.emit(
+            "SQLite", "Зафиксирована версия фактов", версия=inputs["fact_snapshot"]
+        )
+    state = await workflow.ainvoke(inputs)
     report = {
         **state,
         "eval_result": vacancy_evals.grade(state["draft"]["matches"])
@@ -386,6 +396,7 @@ async def revise_report(key: str):
                 "review_history": [],
                 "execution_steps": [],
                 "revision_stopped": False,
+                "revision_stop_reason": "",
             }
         )
     except Exception as exc:
@@ -400,6 +411,60 @@ async def revise_report(key: str):
         report["eval_result"] = vacancy_evals.grade(updated["draft"]["matches"])
     report.pop("approved", None)
     return persist_report(report)
+
+
+@router.post("/{key}/improvement")
+def export_improvement(key: str, feedback: Annotated[str, Form(max_length=2000)] = ""):
+    report = get(key)
+    calls = []
+    input_tokens = output_tokens = 0
+    usage_available = False
+    for _, payload in activity.events_after(key, 0):
+        event = json.loads(payload)
+        details = event.get("details", {})
+        if event["message"] == "Запрашиваем модель":
+            calls.append(
+                f"- {event['actor']} / {details.get('схема', 'схема не сохранена')} / "
+                f"промпт {details.get('версия_промпта', 'не сохранён')}"
+            )
+        if event["message"] == "Расход токенов":
+            input_tokens += details.get("входные_токены") or 0
+            output_tokens += details.get("выходные_токены") or 0
+            usage_available = True
+
+    body = [
+        f"# Задача для Codex — {report['title']}",
+        f"Прогон: {key}. Снимок фактов: {report.get('fact_snapshot', 'не зафиксирован')}.",
+        "",
+        "## Наблюдение пользователя",
+        feedback.strip() or "Пользователь не добавил наблюдение.",
+        "",
+        "## Замечания ревью",
+        *([f"- {issue}" for issue in report["issues"]] or ["Открытых замечаний нет."]),
+        "",
+        "## Оценки и ID доказательств",
+        *[
+            f"- Требование {match['index']}: {match['status']}, факты: "
+            + (", ".join(match["facts"]) or "отсутствуют")
+            for match in report["draft"]["matches"]
+        ],
+        "",
+        "## Прогон",
+        *(calls or ["Вызовы моделей не зафиксированы в журнале."]),
+        f"Токены по журналу: вход {input_tokens}, выход {output_tokens}."
+        if usage_available else "Данные о токенах отсутствуют.",
+        "",
+        "## Что проверить",
+        "Определи этап возникновения ошибки: извлечение, поиск, привязка к роли и периоду, "
+        "оценка или ревью. Сформулируй ожидаемое поведение, опираясь на свидетельства. "
+        "Предложи минимальное изменение и регрессионный Eval. "
+        "Сравни текущую и предлагаемую версии на одинаковых входных данных.",
+    ]
+    return PlainTextResponse(
+        "\n".join(body) + "\n",
+        media_type="text/markdown",
+        headers={"Content-Disposition": 'attachment; filename="codex-review.md"'},
+    )
 
 
 @router.post("/{key}/approve")

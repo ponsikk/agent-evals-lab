@@ -26,3 +26,6 @@ desktop = [
 desktop-build = [
     "pyinstaller>=6,<7 ; sys_platform == 'win32'",
 ]
+evals = [
+    "deepeval>=4,<5",
+]

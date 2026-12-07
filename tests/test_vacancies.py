@@ -1,17 +1,26 @@
+import asyncio
 import json
 import os
 import tempfile
 import unittest
+from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from lab import web
-from lab.vacancy_flow import Audit, Criteria, Draft, Match, Requirement
+from lab import storage, vacancy_facts, web
+from lab.vacancy_flow import (
+    Audit, ClaimCorrection, Criteria, Draft, Match, MatchCorrection, Requirement,
+    constrain_matches, preserve_explicit_skills, review_findings,
+)
 from lab.vacancy_graph import entities, evidence_paths
 from lab.vacancy_requirements import qualification_source
 from lab.vacancy_sources import rvc_link, telegram_message
+from lab.vacancy_tools import evidence_session
+from lab.vacancy_word import DOCUMENT, WORD, apply_edits
 
 
 class JobEvidence(unittest.TestCase):
@@ -30,6 +39,12 @@ class JobEvidence(unittest.TestCase):
         self.assertEqual(paths[1]["graph"], {})
         self.assertEqual(paths[2]["graph"], {"F3": ["Kubernetes"]})
 
+    def test_graph_finds_adjacent_agent_experience_across_languages(self):
+        facts = {"F1": "Разработал поиск по документам", "F2": "В учебном проекте использовал A2A"}
+        path = evidence_paths(facts, ["operated multi-agent workflows in production"], [[]])[0]
+        self.assertEqual(path["fused"], ["F2"])
+        self.assertNotIn("A2A", entities("multi-agent workflows"))
+
     def test_eval_rejects_overclaim_and_wrong_evidence(self):
         from lab.vacancy_evals import grade
 
@@ -41,7 +56,7 @@ class JobEvidence(unittest.TestCase):
         )
         self.assertEqual(result["passed"], 0)
 
-    def test_qualification_sections_focus_extraction(self):
+    def test_qualification_sections_prioritize_without_dropping_context(self):
         source = qualification_source(
             "Our team is proud of its craft.\n"
             "Core responsibilities and success metrics\n"
@@ -51,14 +66,176 @@ class JobEvidence(unittest.TestCase):
             "Experience leading a cross-functional team.\n"
             "Preferred:\nIndustry awards.\n"
             "Technical capabilities\nFigma and Sketch.\n"
-            "Creative Competencies\nShow pride and passion."
+            "Creative Competencies\nShow pride and passion.\nEnglish is required for interviews."
         )
-        self.assertNotIn("craft", source)
-        self.assertNotIn("world-class", source)
-        self.assertNotIn("passion", source)
+        self.assertIn("craft", source)
+        self.assertIn("world-class", source)
+        self.assertIn("English is required for interviews.", source)
+        self.assertLess(source.index("Figma"), source.index("world-class"))
         self.assertLess(source.index("Director experience"), source.index("Figma"))
         self.assertLess(source.index("Figma"), source.index("Industry awards"))
         self.assertEqual(qualification_source("Нужен Python."), "Нужен Python.")
+
+    def test_design_claim_requires_evidence_beyond_implementation(self):
+        state = {
+            "language": "ru",
+            "criteria": ["Проектирование HTTP API на FastAPI"],
+            "facts": {
+                "F1": "Разработал HTTP API на FastAPI.",
+                "F2": "Спроектировал HTTP API на FastAPI.",
+            },
+        }
+        for fact, expected in (("F1", "partial"), ("F2", "matched")):
+            with self.subTest(fact=fact):
+                draft = Draft(
+                    matches=[Match(index=1, status="matched", facts=[fact], explanation="Разработка API")],
+                    letter="Разрабатывал API.",
+                    resume="Разрабатывал API.",
+                )
+                result = constrain_matches(state, draft)
+                self.assertEqual(result.matches[0].status, expected)
+
+    def test_keeps_explicit_required_tools_omitted_by_model(self):
+        text = (
+            "Ищем Backend-разработчика. Обязательно: проектирование API на FastAPI и работа с PostgreSQL. "
+            "Опыт с Qdrant будет плюсом."
+        )
+        first = "Обязательно: проектирование API на FastAPI"
+        picked = {first: Requirement(quote=first, priority="required")}
+        added = preserve_explicit_skills(text, picked)
+        self.assertEqual(list(added), ["работа с PostgreSQL."])
+        self.assertEqual(added["работа с PostgreSQL."].priority, "required")
+
+    def test_word_edit_uses_selected_source_when_match_has_multiple_facts(self):
+        template = BytesIO()
+        with ZipFile(template, "w") as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr(
+                DOCUMENT,
+                f'<w:document xmlns:w="{WORD}"><w:body>'
+                '<w:p><w:r><w:t>Создавал API</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Участвовал в интеграции</w:t></w:r></w:p>'
+                '</w:body></w:document>',
+            )
+        report = {
+            "facts": {"F1": "Создавал API", "F2": "[production] Участвовал в интеграции"},
+            "draft": {"matches": [{
+                "facts": ["F1", "F2"], "proposal_fact": "F2", "proposal": "Участвовал в интеграции сервисов",
+            }]},
+        }
+        document, count = apply_edits(template.getvalue(), report)
+        self.assertEqual(count, 1)
+        with ZipFile(BytesIO(document)) as archive:
+            xml = archive.read(DOCUMENT).decode()
+        self.assertIn(">Создавал API<", xml)
+        self.assertIn(">Участвовал в интеграции сервисов<", xml)
+
+    def test_review_filters_confirmations_and_checks_document_references(self):
+        draft = {
+            "matches": [{"index": 1, "status": "gap"}, {"index": 2, "status": "matched"}],
+            "resume": "Разрабатывал API",
+            "letter": "Руководил международной\nкомандой",
+        }
+        review = Audit(
+            match_corrections=[
+                MatchCorrection(index=1, expected_status="gap", reason="Опыт не указан"),
+                MatchCorrection(index=2, expected_status="partial", reason="Подтверждена часть"),
+            ],
+            claim_corrections=[
+                ClaimCorrection(
+                    field="letter", quote="Руководил международной командой", reason="Не подтверждено"
+                ),
+                ClaimCorrection(field="resume", quote="Управлял бюджетом", reason="Не подтверждено"),
+            ],
+        )
+        issues, reference_errors = review_findings(draft, review)
+        self.assertEqual(len(issues), 2)
+        self.assertIn("Требование 2 · частично", issues[0])
+        self.assertIn("Письмо, «Руководил международной командой»", issues[1])
+        self.assertEqual(len(reference_errors), 1)
+        self.assertFalse(any("Требование 1" in item for item in issues))
+
+    def test_supported_claim_remains_usable_for_partial_match(self):
+        text = "Разработал HTTP API на FastAPI."
+        draft = {
+            "matches": [{"index": 1, "status": "partial"}],
+            "resume": text,
+            "letter": text,
+        }
+        review = Audit(
+            match_corrections=[],
+            claim_corrections=[
+                ClaimCorrection(
+                    field="letter", kind="requirement_gap", quote=text,
+                    reason="Факт подтверждает разработку, но не проектирование.",
+                ),
+            ],
+        )
+        self.assertEqual(review_findings(draft, review), ([], []))
+
+    def test_review_checks_explanation_even_when_match_status_is_correct(self):
+        draft = {
+            "matches": [
+                {"index": 1, "status": "matched", "explanation": "Создал поиск по документам"},
+                {"index": 2, "status": "partial", "explanation": "Добавил маршрутизацию запросов"},
+            ],
+            "resume": "Создал поиск по документам",
+            "letter": "Создал поиск по документам",
+        }
+        review = Audit(
+            match_corrections=[],
+            claim_corrections=[
+                ClaimCorrection(
+                    field="explanation", index=2, quote="маршрутизацию запросов",
+                    reason="Факт подтверждает только поиск по документам",
+                ),
+                ClaimCorrection(
+                    field="explanation", index=1, quote="маршрутизацию запросов",
+                    reason="Указан неверный критерий",
+                ),
+            ],
+        )
+        issues, reference_errors = review_findings(draft, review)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("Объяснение требования 2", issues[0])
+        self.assertEqual(len(reference_errors), 1)
+        self.assertIn("Объяснение требования 1", reference_errors[0])
+
+    def test_mcp_reads_pinned_snapshot_and_filters_experience(self):
+        lines = [
+            "[learning] Песочница · Разработчик (2024) — Сделал A2A",
+            "[production] Проект · Team Lead (2025) — Реализовал A2A",
+        ]
+
+        async def look_up(snapshot_id):
+            async with evidence_session() as session:
+                found = await session.call_tool(
+                    "get_fact", {"snapshot_id": snapshot_id, "fact_id": "F1"}
+                )
+                search = await session.call_tool(
+                    "search_facts",
+                    {"snapshot_id": snapshot_id, "queries": ["A2A"], "experience": "production"},
+                )
+            self.assertFalse(found.isError, found.content)
+            self.assertFalse(search.isError, search.content)
+            return found.structuredContent, search.structuredContent["paths"]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"LAB_DB": str(Path(tmp) / "facts.db")}
+        ):
+            with closing(storage.connect()) as db, db:
+                vacancy_facts.init(db)
+                original = vacancy_facts.snapshot(db, lines)
+                reordered = vacancy_facts.snapshot(db, lines[::-1])
+                self.assertEqual(original, vacancy_facts.snapshot(db, lines))
+            fact, paths = asyncio.run(look_up(original))
+            self.assertNotEqual(original, reordered)
+            self.assertEqual(fact["stable_id"], vacancy_facts.load(reordered)["F2"]["stable_id"])
+            self.assertEqual(fact["quote"], "Сделал A2A")
+            self.assertEqual(fact["role"], "Разработчик")
+            self.assertEqual(fact["period"], "2024")
+            self.assertEqual(fact["experience"], "learning")
+            self.assertEqual(paths[0]["fused"], ["F2"])
 
     def test_sources(self):
         self.assertEqual(
@@ -109,6 +286,8 @@ class JobEvidence(unittest.TestCase):
             path = response.headers["location"]
             result = c.get(path)
             self.assertIn("Требование → PostgreSQL → F3", result.text)
+            self.assertIn("Предлагаемые изменения резюме", result.text)
+            self.assertIn("Исходный опыт", result.text)
             trace = result.text.split("<summary>Этапы выполнения</summary>", 1)[1]
             trace = trace.split("</ol>", 1)[0]
             self.assertEqual(trace.count("Решение об уточняющем поиске"), 2)
@@ -141,7 +320,16 @@ class JobEvidence(unittest.TestCase):
                         ),
                         letter="Владею GraphRAG",
                     )
-                return Audit(issues=["Графовый опыт не подтверждён"])
+                return Audit(
+                    match_corrections=[
+                        MatchCorrection(index=1, expected_status="gap", reason="Графовый опыт не подтверждён")
+                    ],
+                    claim_corrections=[
+                        ClaimCorrection(field="letter", quote="Владею GraphRAG", reason="В фактах указан только RAG")
+                    ],
+                    needs_resume_update=False,
+                    resume_reason="Добавлять графовый опыт оснований нет.",
+                )
 
             with patch("lab.vacancy_flow.ask", side_effect=judge):
                 live = c.post(
@@ -160,4 +348,6 @@ class JobEvidence(unittest.TestCase):
             self.assertIn("Обязательно", report)
             self.assertNotIn("Некорректная правка", report)
             self.assertIn("Проверки агента · 2", report)
+            self.assertIn("Предварительная оценка адаптации резюме", report)
+            self.assertIn("Письмо, «Владею GraphRAG»", report)
             self.assertEqual(c.post(bad + "/approve").status_code, 409)

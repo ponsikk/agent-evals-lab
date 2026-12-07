@@ -5,6 +5,8 @@ from xml.dom import minidom
 from xml.parsers.expat import ExpatError
 from zipfile import BadZipFile, ZipFile
 
+from .vacancy_facts import EXPERIENCE_TAG
+
 DOCUMENT = "word/document.xml"
 WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 LIMIT = 3_000_000
@@ -35,6 +37,14 @@ def index_line(lines, nodes):
         lines.setdefault(key, []).append(nodes)
 
 
+def proposal_source(match):
+    facts = match["facts"]
+    key = match.get("proposal_fact")
+    if key:
+        return key if key in facts else None
+    return facts[0] if len(facts) == 1 else None
+
+
 def apply_edits(template, report):
     document = open_document(template)
     paragraphs = {}
@@ -50,11 +60,11 @@ def apply_edits(template, report):
 
     edits = {}
     for match in report["draft"]["matches"]:
-        facts = match["facts"]
+        fact = proposal_source(match)
         proposal = match.get("proposal", "").strip()
-        if len(facts) != 1 or not proposal or "\n" in proposal:
+        if not fact or not proposal or "\n" in proposal:
             continue
-        source = report["facts"].get(facts[0], "")
+        source = EXPERIENCE_TAG.sub("", report["facts"].get(fact, ""), count=1)
         variants = {normalized(source)}
         separator = ") — "
         if separator in source:

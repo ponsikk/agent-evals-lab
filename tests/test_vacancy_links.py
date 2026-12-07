@@ -11,8 +11,8 @@ from fastapi.testclient import TestClient
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage
 
-from lab import web
-from lab.vacancy_flow import Audit, Criteria, Draft, Match, Requirement
+from lab import vacancy_facts, web
+from lab.vacancy_flow import Audit, Criteria, Draft, Match, MatchCorrection, Requirement
 from lab.vacancy_links import parse_posting, public_page, read_vacancy_link
 
 
@@ -132,8 +132,11 @@ class VacancyLinks(unittest.TestCase):
             result = c.post("/vacancies/analyze", data=data)
             self.assertIn("Готовое письмо", result.text)
             self.assertIn("Открыть Telegram", result.text)
+            inputs = dict(run.await_args.args[0])
+            version = inputs.pop("fact_snapshot")
+            self.assertEqual(vacancy_facts.load(version)["F1"]["quote"], "Пишу на Python")
             self.assertEqual(
-                run.await_args.args[0],
+                inputs,
                 {
                     "text": "Нужен Python",
                     "facts": {"F1": "Пишу на Python"},
@@ -169,7 +172,14 @@ class VacancyLinks(unittest.TestCase):
             OutputParserException("Ответ первого запроса не разобран"),
             Criteria(requirements=[Requirement(quote=quote, priority="required")], language="ru"),
             draft,
-            Audit(issues=[], needs_resume_update=False, resume_reason="Достаточно письма"),
+            Audit(
+                match_corrections=[
+                    MatchCorrection(index=1, expected_status="matched", reason="Python подтверждён")
+                ],
+                claim_corrections=[],
+                needs_resume_update=False,
+                resume_reason="Достаточно письма",
+            ),
         ]
         raw = AIMessage(content="", usage_metadata={"input_tokens": 15, "output_tokens": 3, "total_tokens": 18})
         mock_llm = Mock()
@@ -212,13 +222,26 @@ class VacancyLinks(unittest.TestCase):
             self.assertIn('"входные_токены": 15', log)
             self.assertEqual(mock_llm.with_structured_output.return_value.ainvoke.await_count, 4)
             self.assertNotIn("Решение об уточняющем поиске", log)
-            self.assertIn("Получены кандидаты по хеш-векторам", log)
+            self.assertIn("MCP · search_facts", log)
+            self.assertIn("Qdrant и граф вернули кандидатов", log)
             self.assertIn("test-reviewer", log)
             self.assertIn("Достаточно письма", log)
             self.assertNotIn("private-test-key", log)
             self.assertNotIn("private-link-parameter", log)
             self.assertNotIn("Пишу на Python", log)
-            self.assertIn("Открыть подробный журнал проверки", c.get(f"/vacancies/{key}").text)
+            report = c.get(f"/vacancies/{key}").text
+            self.assertIn("Открыть подробный журнал проверки", report)
+            self.assertLess(report.index("Задача для Codex"), report.index("Соответствие вакансии"))
+            self.assertIn("Резюме менять не требуется", report)
+            self.assertNotIn("Замечания к комплекту", report)
+            task = c.post(
+                f"/vacancies/{key}/improvement", data={"feedback": "Проверить покрытие навыков"}
+            )
+            self.assertEqual(task.status_code, 200)
+            self.assertIn("Проверить покрытие навыков", task.text)
+            self.assertIn("Требование 1: matched, факты: F1", task.text)
+            self.assertIn("Токены по журналу: вход 60, выход 12", task.text)
+            self.assertNotIn("Пишу на Python", task.text)
 
             chat.reset_mock()
             fetch.side_effect = ValueError("Источник вернул HTTP 403")

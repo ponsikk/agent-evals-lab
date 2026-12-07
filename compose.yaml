@@ -51,6 +51,22 @@ services:
       retries: 30
       start_period: 10s
       start_interval: 1s
+  vacancy-evals:
+    profiles: ["evals"]
+    image: agent-evals-lab:vacancy-evals
+    build:
+      context: .
+      target: vacancy-evals
+    environment:
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-https://openrouter.ai/api/v1}
+      WRITER_MODEL: ${WRITER_MODEL:-}
+      REVIEWER_MODEL: ${REVIEWER_MODEL:-}
+      EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-}
+      QDRANT_URL: http://qdrant:6333
+      DEEPEVAL_TELEMETRY_OPT_OUT: "1"
+    depends_on:
+      - qdrant
   qdrant:
     image: qdrant/qdrant:v1.13.3
     restart: unless-stopped

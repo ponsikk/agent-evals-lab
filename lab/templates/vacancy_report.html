@@ -1,6 +1,12 @@
 {% extends "layout.html" %}{% block content %}
 <a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
 {% if has_activity %}<p><a href="/vacancies/activity/{{ s.id }}">Открыть подробный журнал проверки →</a></p>{% endif %}
+<details><summary>Задача для Codex</summary>
+<form method="post" action="/vacancies/{{ s.id }}/improvement">
+<label>Ваше наблюдение<textarea name="feedback" maxlength="2000" rows="3"></textarea></label>
+<button>Скачать задачу</button>
+</form>
+</details>
 {% if s.application_action %}
 {% set action = s.application_action %}
 <section><h2>Следующий шаг</h2>
@@ -16,19 +22,35 @@
 {% set labels = {'required':'Обязательно','preferred':'Желательно','responsibility':'Обязанность'} %}
 {% set statuses = {'matched':'Подтверждено','partial':'Частично','gap':'Нет данных'} %}
 {% set has_proposals = s.draft.matches | selectattr('proposal', 'defined') | selectattr('proposal') | list %}
+{% if has_proposals %}
+<section>
+<h2>Предлагаемые изменения резюме</h2>
+{% if s.issues %}<p>Предложения ожидают проверки.</p>{% endif %}
+<div style="overflow-x:auto"><table>
+<thead><tr><th>Исходный опыт</th><th>Предлагаемая формулировка</th><th>Требование вакансии</th></tr></thead>
+<tbody>
+{% for m in has_proposals | sort(attribute='index') %}
+{% if 1 <= m.index <= s.criteria | length %}
+<tr><td>{% if m.proposal_fact and m.proposal_fact in m.facts %}<small>{{ m.proposal_fact }} · {{ s.facts.get(m.proposal_fact, 'Факт не найден') }}</small>{% else %}{% for f in m.facts %}<small>{{ f }} · {{ s.facts.get(f, 'Факт не найден') }}</small>{% endfor %}{% endif %}</td>
+<td>{{ m.proposal }}</td><td>{{ s.criteria[m.index-1] }}</td></tr>
+{% endif %}
+{% endfor %}
+</tbody></table></div>
+</section>
+{% endif %}
 <section>
 <h2>Соответствие вакансии</h2>
+{% if s.criteria_limit_reached %}<p>Достигнут лимит критериев. В объявлении могут быть дополнительные условия.</p>{% endif %}
 {% if s.issues %}<p>Черновая оценка. Ревью выявило замечания.</p>{% endif %}
 <p>{% for code,label in statuses.items() %}{{ label }} · {{ s.draft.matches | selectattr('status', 'equalto', code) | list | length }}{{ ' / ' if not loop.last else '' }}{% endfor %}</p>
 <div style="overflow-x:auto"><table>
-<thead><tr><th>Требование</th><th>Оценка и причина</th><th>Факты профиля</th>{% if has_proposals %}<th>Правка резюме</th>{% endif %}</tr></thead>
+<thead><tr><th>Требование</th><th>Оценка и причина</th><th>Факты профиля</th></tr></thead>
 <tbody>
 {% for m in s.draft.matches | sort(attribute='index') %}
 <tr>
 <td>{% if s.priorities and 1 <= m.index <= s.priorities|length %}<small>{{ labels[s.priorities[m.index-1]] }}</small>{% endif %}{{ s.criteria[m.index-1] if 1 <= m.index <= s.criteria|length else 'Неизвестный критерий' }}</td>
 <td><strong>{{ statuses[m.status] }}</strong><small>{{ m.explanation }}</small></td>
 <td>{% for f in m.facts %}<small>{{ f }} · {{ s.facts.get(f,'ID не найден') }}</small>{% else %}—{% endfor %}</td>
-{% if has_proposals %}<td>{{ m.proposal|default('') or '—' }}</td>{% endif %}
 </tr>
 {% endfor %}
 </tbody></table></div>
@@ -48,22 +70,23 @@
 {% if s.previous_report %}<p><a href="/vacancies/{{ s.previous_report }}">Открыть предыдущую версию</a></p>{% endif %}
 {% if s.review_history %}<details><summary>Проверки агента · {{ s.review_history|length }}</summary>
 {% for issues in s.review_history %}<p>Проверка {{ loop.index }} · замечаний {{ issues|length }}</p><ul>{% for issue in issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endfor %}
-{% if s.revision_stopped %}<p>Доработку остановили, когда автор не смог обновить черновик.</p>{% endif %}
+{% if s.revision_stopped %}<p>{{ s.revision_stop_reason or 'Автоматическая доработка оставила замечания открытыми.' }}</p>{% endif %}
 </details>{% endif %}
-{% if s.issues %}<h2>Замечания к комплекту</h2>{% for issue in s.issues %}<p>{{ issue }}</p>{% endfor %}
-{% if s.mode == 'live' and s.ranked %}<form method="post" action="/vacancies/{{ s.id }}/revise" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Дорабатываем…'"><button>Доработать черновик</button></form>{% endif %}
+{% if s.issues %}<h2>Замечания к комплекту</h2><p>Экспорт откроется после успешного ревью.</p>{% for issue in s.issues %}<p>{{ issue }}</p>{% endfor %}
+{% if s.mode == 'live' and s.ranked %}<form method="post" action="/vacancies/{{ s.id }}/revise" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Дорабатываем…'"><button>Повторить ревью</button></form>{% endif %}
 {% endif %}
 </section>
-<details><summary>Черновик отклика</summary>
+<details><summary>{{ "Черновик отклика · на проверке" if s.issues else "Черновик отклика" }}</summary>
 <section>
-{% if s.resume_reason %}<p><strong>{{ 'Резюме стоит адаптировать' if s.needs_resume_update else 'Резюме менять не требуется' }}</strong></p><p>{{ s.resume_reason }}</p>{% endif %}
+{% if s.resume_reason %}<p><strong>{{ 'Предварительная оценка адаптации резюме' if s.issues else ('Резюме стоит адаптировать' if s.needs_resume_update else 'Резюме менять не требуется') }}</strong></p><p>{{ s.resume_reason }}</p>{% endif %}
 {% if s.needs_resume_update is not sameas false %}<h2>Раздел опыта резюме</h2><p style="white-space:pre-line">{{ s.draft.resume }}</p>{% endif %}
 <h2>Сопроводительное письмо</h2><p style="white-space:pre-line">{{ s.draft.letter }}</p>
 </section>
 </details>
 <details><summary>Вакансия и факты, использованные в проверке</summary>
-<p>{{ 'Сохранённый профиль на момент запуска' if s.source == 'link' else ('Учебный профиль' if s.mode == 'demo' or s.eval_result else 'Факты из формы ручного запуска') }}</p><p>{{ s.ref }}</p><p style="white-space:pre-line">{{ s.text }}</p>{% for key, fact in s.facts.items() %}<p>{{ key }} · {{ fact }}</p>{% endfor %}</details>
+<p>{{ 'Сохранённый профиль на момент запуска' if s.source == 'link' else ('Учебный профиль' if s.mode == 'demo' or s.eval_result else 'Факты из формы ручного запуска') }}</p>{% if s.fact_snapshot %}<p>Версия профиля <code>{{ s.fact_snapshot[:12] }}</code></p>{% endif %}<p>{{ s.ref }}</p><p style="white-space:pre-line">{{ s.text }}</p>{% for key, fact in s.facts.items() %}<p>{{ key }} · {{ fact }}</p>{% endfor %}</details>
 {% if not s.issues %}<section>
 {% if s.approved %}<div class="actions">{% if s.needs_resume_update is not sameas false %}<a href="/vacancies/{{ s.id }}/word" title="В копию попадут правки, однозначно привязанные к абзацам">Скачать резюме · DOCX</a> <a href="/vacancies/{{ s.id }}/export/resume">Скачать опыт · MD</a>{% endif %}<a href="/vacancies/{{ s.id }}/export/letter">Скачать письмо · MD</a></div>
 {% else %}<form method="post" action="/vacancies/{{ s.id }}/approve"><button>Проверил текст · разрешить экспорт</button></form>{% endif %}</section>{% endif %}
+
 {% endblock %}
