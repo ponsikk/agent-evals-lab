@@ -19,6 +19,19 @@ DURATION = re.compile(
 CONTEXT = re.compile(r"\b(?:коммерческ\w+|промышленн\w+|commercial|production)\b", re.IGNORECASE)
 
 
+DIRECT_USE = re.compile(
+    r"^\s*(?:\[[^\]\n]+\]\s*)?(?:(?:я|i)\s+)?"
+    r"(?:(?:\d+|один|два|три|четыре|пять|несколько)\s+(?:лет|год(?:а|ов)?|месяц(?:а|ев)?)\s+)?"
+    r"(?:использовал[аи]?|работал[аи]?\s+с|used|worked with|"
+    r"(?:разрабатывал[аи]?|разработал[аи]?|писал[аи]?)\s+[^.!?,;:\n]{1,90}?\s+на)\s+",
+    re.IGNORECASE,
+)
+NON_AFFIRMATIVE = re.compile(
+    r"\?|\b(?:не|нет|без|планировал[аи]?|возможно|not|never|without|would|could|might)\b",
+    re.IGNORECASE,
+)
+
+
 class SubCheck(BaseModel):
     check: str = Field(min_length=1, max_length=450)
     status: AtomicStatus
@@ -72,6 +85,21 @@ def planned_checks(quote, proposals):
     return list(checks.values()) or [quote]
 
 
+def direct_usage_fact(check, facts):
+    if not TECHNOLOGY.fullmatch(check):
+        return None
+    skill = normalize_requirement(check)
+    for fact_id, fact in facts.items():
+        for sentence in re.split(r"(?<=[.!?;])\s+|\n", fact):
+            use = DIRECT_USE.match(sentence)
+            if use is None or NON_AFFIRMATIVE.search(sentence) or ALTERNATIVE.search(sentence):
+                continue
+            mention = TECHNOLOGY.match(sentence, use.end())
+            if mention and normalize_requirement(mention[0]) == skill:
+                return fact_id
+    return None
+
+
 def normalize_checks(expected, reported, facts, criterion, language):
     by_check = {}
     for item in reported:
@@ -81,10 +109,20 @@ def normalize_checks(expected, reported, facts, criterion, language):
         else:
             by_check[key] = item
     resolved = []
+    corrected = []
     for check in expected:
         atom = by_check.get(normalize_requirement(check))
         if atom is None:
             resolved.append(SubCheck(check=check, status="needs_clarification"))
+            continue
+        if atom.status != "confirmed" and (fact_id := direct_usage_fact(check, facts)):
+            reason = (
+                "Исходный факт прямо описывает применение технологии."
+                if language == "ru" else "The cited fact directly describes use of this technology."
+            )
+            accepted = SubCheck(check=check, status="confirmed", fact_id=fact_id, reason=reason)
+            resolved.append(accepted)
+            corrected.append(accepted)
             continue
         if atom.status == "confirmed":
             evidence = facts.get(atom.fact_id)
@@ -112,4 +150,4 @@ def normalize_checks(expected, reported, facts, criterion, language):
             "check": check,
             "fact_id": atom.fact_id if atom.status == "confirmed" else None,
         }))
-    return resolved
+    return resolved, corrected

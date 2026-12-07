@@ -17,10 +17,11 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from . import vacancy_activity as trace, vacancy_facts
 from .models import chat, model_actor
 from .vacancy_atoms import AtomicDraft, SubCheck, normalize_checks, planned_checks
-from .vacancy_graph import evidence_paths
+from .vacancy_graph import entities, evidence_paths
 from .vacancy_requirements import (
     API_DESIGN, API_DESIGN_ACTION, CONTEXT_CATEGORIES, Category, Priority, Requirement,
-    classify_requirements, explicit_required_clauses, named_technologies, qualification_source,
+    classify_requirements, explicit_preferred_experience, explicit_required_clauses,
+    named_technologies, qualification_source,
 )
 from .vacancy_retrieval import COLLECTION, retrieve
 from .vacancy_review import Audit, Status, review_findings
@@ -212,17 +213,20 @@ async def structured_reply(role, schema, messages):
 
 
 def preserve_explicit_skills(text, selected):
+    def known_skills(quote):
+        return named_technologies(quote) | {entity.casefold() for entity in entities(quote)}
+
     found = {
         entity for quote, item in selected.items()
         if item.priority == "required" and item.category not in CONTEXT_CATEGORIES
-        for entity in named_technologies(quote)
+        for entity in known_skills(quote)
     }
     promoted = {}
     for quote in explicit_required_clauses(text):
         item = selected.get(quote)
         if item and item.category in CONTEXT_CATEGORIES:
             continue
-        skills = named_technologies(quote)
+        skills = known_skills(quote)
         if skills - found:
             promoted[quote] = (
                 item.model_copy(update={"priority": "required"}) if item
@@ -256,12 +260,13 @@ async def extract(s):
             Criteria,
             f"Выдели до {MAX_REQUIREMENTS} требований и до {MAX_CONTEXT_ITEMS} пунктов контекста "
             "с точными цитатами до 450 символов. Для каждого пункта укажи category. "
-            "hard_skill — требуемый навык, инструмент, образование или явно требуемый прошлый "
-            "опыт в домене; experience_duration — условие о стаже; management — опыт руководства; "
+            "hard_skill — навык, инструмент, образование, обязательный или желательный "
+            "прошлый опыт в домене; experience_duration — условие о стаже; management — опыт руководства; "
             "responsibility — задача будущей роли; company_domain — описание продукта, компании "
             "или её текущего стека; work_condition — удалённость, график, локация или формат договора. "
             "Например, «компания из iGaming» описывает работодателя, а «опыт в iGaming обязателен» "
-            "описывает квалификацию кандидата. Удалённость в объявлении описывает формат вакансии. "
+            "описывает квалификацию кандидата. «Опыт в iGaming будет плюсом» — желательная "
+            "квалификация кандидата. Удалённость в объявлении описывает формат вакансии. "
             "В sub_checks укажи отдельные проверяемые части, дословно из quote. Для «TypeScript от 5 лет, "
             "коммерческий опыт» выдели технологию, срок и коммерческий контекст. Для списка технологий "
             "выдели каждый инструмент. Если условие допускает варианты через «или», сохрани "
@@ -298,6 +303,13 @@ async def extract(s):
         language = "ru" if re.search(r"[А-Яа-яЁё]{3,}", s["text"]) else "en"
     supplements = preserve_explicit_skills(original, confirmed) if s["mode"] == "live" else {}
     confirmed = {**supplements, **{q: item for q, item in confirmed.items() if q not in supplements}}
+    preferred = explicit_preferred_experience(original) if s["mode"] == "live" else []
+    for quote in preferred:
+        item = confirmed.get(quote)
+        confirmed[quote] = (
+            item.model_copy(update={"priority": "preferred", "category": "hard_skill"})
+            if item else Requirement(quote=quote, priority="preferred", category="hard_skill")
+        )
     selected, context = classify_requirements(confirmed)
     if not selected:
         trace.emit("Python", "Найден контекст вакансии, требования к кандидату отсутствуют", контекст=context)
@@ -309,7 +321,8 @@ async def extract(s):
         "Python", "Отделены контекст вакансии и критерии поиска",
         критериев=len(quotes), контекст=context,
         дублей=len(confirmed) - len(selected) - len(context),
-        восстановлены_явные_навыки=list(supplements), язык=language,
+        восстановлены_явные_навыки=list(supplements),
+        явно_желательный_опыт=preferred, язык=language,
     )
     return {
         "criteria": quotes, "priorities": priorities, "language": language,
@@ -419,20 +432,26 @@ def atomic_results(state, draft):
     matches = []
     for item in draft.matches:
         index = item.index - 1
+        corrected = []
         if 0 <= index < len(state["criteria"]):
-            checks = normalize_checks(
+            checks, corrected = normalize_checks(
                 state["criterion_sub_checks"][index], item.sub_checks, evidence,
                 state["criteria"][index], state["language"],
             )
         else:
             checks = []
+        if corrected:
+            trace.emit(
+                "Python", "Применение технологии подтверждено исходной формулировкой",
+                требование=item.index, атомы=[atom.model_dump() for atom in corrected],
+            )
         confirmed = [check.fact_id for check in checks if check.status == "confirmed"]
         status = "gap"
         if confirmed:
             status = "matched" if len(confirmed) == len(checks) else "partial"
         match = Match(
             index=item.index, status=status, facts=list(dict.fromkeys(confirmed)),
-            explanation=item.explanation, sub_checks=checks,
+            explanation="" if corrected else item.explanation, sub_checks=checks,
             proposal=item.proposal, proposal_fact=item.proposal_fact,
         )
         source = proposal_source(match.model_dump())
@@ -565,6 +584,19 @@ async def audit(s):
     decision = {}
     if s["mode"] == "live":
         evidence = available_evidence(s)
+        review_draft = {
+            **s["draft"],
+            "matches": [
+                {
+                    **match,
+                    "sub_checks": [
+                        {"atom_index": index, **atom}
+                        for index, atom in enumerate(match.get("sub_checks", []), 1)
+                    ],
+                }
+                for match in matches
+            ],
+        }
         review = await ask(
             "REVIEWER",
             Audit,
@@ -576,7 +608,7 @@ async def audit(s):
             "Для этих типов укажи field, точную quote без внешних кавычек, fact_id если применим, "
             "и index если проверяешь explanation. Сверяй предложение с proposal_fact или единственным фактом. "
             "status_disagreement — нужно изменить отдельную оценку. Если есть sub_checks, "
-            "укажи index, точный текст атома в quote и expected_atom_status. Итоговый статус вычисляет Python. "
+            "укажи index требования, atom_index части и expected_atom_status. Итоговый статус вычисляет Python. "
             "Одна отсутствующая часть не отменяет подтверждения других частей. "
             "Для старого черновика без sub_checks укажи index и expected_status. "
             "confirmed_gap — уже отражённый пробел или подтверждение частичного совпадения. "
@@ -586,7 +618,7 @@ async def audit(s):
             "Отдельно заполни needs_resume_update и resume_reason для исходного резюме.",
             {
                 "criteria": s["criteria"], "priorities": s.get("priorities", []),
-                "facts": evidence, "draft": s["draft"], "language": s["language"],
+                "facts": evidence, "draft": review_draft, "language": s["language"],
             },
         )
         changes, reference_errors, notes = review_findings(s["draft"], review, evidence)

@@ -26,6 +26,7 @@ class ReviewIssue(BaseModel):
     field: Literal["resume", "letter", "proposal", "explanation"] | None = None
     quote: str | None = Field(default=None, min_length=1, max_length=450)
     expected_status: Status | None = None
+    atom_index: int | None = None
     expected_atom_status: AtomicStatus | None = None
 
 
@@ -60,13 +61,14 @@ def review_findings(draft, review, evidence):
                 if issue.expected_atom_status is None:
                     notes.append(issue.model_dump(exclude_none=True))
                     continue
-                check = normalize_requirement(issue.quote or "")
-                atom = next(
-                    (item for item in match["sub_checks"] if normalize_requirement(item["check"]) == check),
-                    None,
-                )
+                atoms = match["sub_checks"]
+                if issue.atom_index is not None:
+                    atom = atoms[issue.atom_index - 1] if 1 <= issue.atom_index <= len(atoms) else None
+                else:
+                    check = normalize_requirement(issue.quote or "")
+                    atom = next((item for item in atoms if normalize_requirement(item["check"]) == check), None)
                 if atom is None:
-                    reference_errors.append(f"Ревьюер не указал действительную часть требования {issue.index}.")
+                    notes.append({**issue.model_dump(exclude_none=True), "reference": "unresolved_atom"})
                 elif atom["status"] != issue.expected_atom_status:
                     blockers.append(
                         f"Требование {issue.index}, «{atom['check']}» → "

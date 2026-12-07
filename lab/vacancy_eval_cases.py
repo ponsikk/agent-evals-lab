@@ -22,7 +22,7 @@ CASES = (
     VacancyCase(
         key="backend-api",
         required_terms=("FastAPI", "PostgreSQL"),
-        expected_statuses=(("FastAPI", "partial"), ("PostgreSQL", "matched")),
+        expected_statuses=(("FastAPI", "partial"), ("PostgreSQL", "matched"), ("платёжном домене", "gap")),
         vacancy=(
             "Ищем Backend-разработчика Python. Обязательно: проектирование HTTP API "
             "на FastAPI и работа с PostgreSQL. Опыт в платёжном домене будет плюсом."

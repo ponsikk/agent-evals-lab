@@ -159,6 +159,18 @@ def explicit_required_clauses(text):
                 yield clause
 
 
+PREFERRED_EXPERIENCE = re.compile(
+    r"(?:^[ \t]*[-*•]?[ \t]*|(?<=[.!?;])[ \t]+)"
+    r"((?:опыт|(?:prior[ \t]+)?experience)\b(?:(?![.!?][ \t])[^\r\n!?;]){1,400}?"
+    r"[ \t]+(?:будет (?:плюсом|преимуществом)|is (?:a plus|preferred)|would be a plus)\b[.!?]?)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def explicit_preferred_experience(text):
+    return [match[1] for match in PREFERRED_EXPERIENCE.finditer(text)]
+
+
 API_DESIGN = re.compile(
     r"проектировани[еяю](?:\s+\w+){0,2}\s+API\b"
     r"|\bdesign(?:ing)?(?:\s+\w+){0,2}\s+APIs?\b|\bAPI design\b",

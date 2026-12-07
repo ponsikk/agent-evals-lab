@@ -70,6 +70,22 @@ class RequirementCategories(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extracted["criteria"], [required, optional])
         self.assertEqual(extracted["priorities"], ["required", "preferred"])
 
+    async def test_clear_optional_experience_is_kept_even_if_omitted_or_misclassified(self):
+        optional = "Опыт в платёжном домене будет плюсом."
+        text = f"{DOMAIN} Нужен Python. {optional}"
+        required = {"quote": "Нужен Python.", "category": "hard_skill", "priority": "required"}
+        company = {"quote": DOMAIN, "category": "company_domain", "priority": "preferred"}
+        wrong_category = {"quote": optional, "category": "company_domain", "priority": "preferred"}
+        for extra in ([], [wrong_category]):
+            with self.subTest(extra=extra):
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    payload = {"requirements": [required, company, *extra], "language": "ru"}
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+                    result = await extract({"text": text, "mode": "live", "language": "auto"})
+                self.assertEqual(result["criteria"], ["Нужен Python.", optional])
+                self.assertEqual(result["priorities"], ["required", "preferred"])
+                self.assertEqual(result["vacancy_context"], [{"quote": DOMAIN, "category": "company_domain"}])
+
     def test_model_must_choose_a_category(self):
         with self.assertRaises(ValidationError):
             Requirement.model_validate({"quote": STACK, "priority": "required"})

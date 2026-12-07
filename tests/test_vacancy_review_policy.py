@@ -107,8 +107,16 @@ class ReviewPolicy(unittest.IsolatedAsyncioTestCase):
             result = await audit(current)
         self.assertEqual(result["issues"], [])
 
+        unlinked = Audit.model_validate(review_payload({
+            **issue, "quote": "Общий статус требования", "expected_atom_status": "missing",
+        }))
+        with patch("lab.vacancy_flow.ask", new=AsyncMock(return_value=unlinked)):
+            result = await audit(current)
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["review_notes"][0]["reference"], "unresolved_atom")
+
         atomic = Audit.model_validate(review_payload({
-            **issue, "quote": "Техническое руководство", "expected_atom_status": "missing",
+            **issue, "atom_index": 1, "expected_atom_status": "missing",
             "comment": "Цитата описывает другую роль.",
         }))
         with patch("lab.vacancy_flow.ask", new=AsyncMock(return_value=atomic)):

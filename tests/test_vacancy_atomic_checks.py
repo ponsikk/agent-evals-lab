@@ -68,6 +68,39 @@ class VacancyAtomicChecks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(match["proposal"])
         self.assertFalse(match["proposal_fact"])
 
+    async def test_direct_usage_confirms_technology_separately_from_duration(self):
+        quote = "Коммерческий опыт разработки на TypeScript от 5 лет"
+        state = {
+            "mode": "live", "language": "ru", "criteria": [quote],
+            "criterion_sub_checks": [["TypeScript", "от 5 лет"]], "ranked": [["F1"]],
+        }
+        payload = {
+            "matches": [{
+                "index": 1, "explanation": "Требуется пять лет, TypeScript не подтвержден.",
+                "sub_checks": [
+                    {"check": "TypeScript", "status": "missing"},
+                    {"check": "от 5 лет", "status": "missing"},
+                ],
+            }],
+            "resume": "Опыт работы", "letter": "Готов обсудить",
+        }
+        for evidence, expected, refs in (
+            ("Два года разрабатывал интерфейсы на TypeScript в коммерческом проекте.", "partial", ["F1"]),
+            ("Не разрабатывал интерфейсы на TypeScript.", "gap", []),
+            ("В проекте коллеги использовали TypeScript.", "gap", []),
+        ):
+            with self.subTest(evidence=evidence):
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+                    result = await draft({**state, "facts": {"F1": evidence}})
+                match = result["draft"]["matches"][0]
+                self.assertEqual(match["status"], expected)
+                self.assertEqual(match["facts"], refs)
+                self.assertEqual(match["sub_checks"][1]["status"], "missing")
+                if refs:
+                    self.assertEqual(match["sub_checks"][0]["status"], "confirmed")
+                    self.assertEqual(match["explanation"], "")
+
     async def test_status_is_computed_from_confirmed_atoms(self):
         state = {
             "mode": "live", "language": "ru", "criteria": [STACK],
