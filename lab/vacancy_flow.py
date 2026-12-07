@@ -16,20 +16,22 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import vacancy_activity as trace, vacancy_facts
 from .models import chat, model_actor
-from .vacancy_graph import entities, evidence_paths
+from .vacancy_atoms import AtomicDraft, SubCheck, normalize_checks, planned_checks
+from .vacancy_graph import evidence_paths
 from .vacancy_requirements import (
-    API_DESIGN, API_DESIGN_ACTION, explicit_required_clauses, qualification_source,
+    API_DESIGN, API_DESIGN_ACTION, CONTEXT_CATEGORIES, Category, Priority, Requirement,
+    classify_requirements, explicit_required_clauses, named_technologies, qualification_source,
 )
 from .vacancy_retrieval import COLLECTION, retrieve
+from .vacancy_review import Audit, Status, review_findings
 from .vacancy_tools import call_search
 from .vacancy_word import proposal_source
 DEMO_FACTS = "Создал API на Python и FastAPI для обработки документов.\nРеализовал A2A в учебном проекте со сметчиком.\nРазработал RAG-поиск на Qdrant; метаданные храню в Postgres."
 DEMO_JOB = "Ищем Python-разработчика. Нужен FastAPI. Обязателен коммерческий опыт с Kubernetes. Нужен производственный опыт интеграции агентов по A2A. Нужен PostgreSQL. Нужен GraphRAG."
-Status = Literal["matched", "partial", "gap"]
 
 
 MAX_REQUIREMENTS = 15
-Priority = Literal["required", "preferred", "responsibility"]
+MAX_CONTEXT_ITEMS = 5
 
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
@@ -43,14 +45,8 @@ EVIDENCE_RULES = (
 )
 
 
-class Requirement(BaseModel):
-    quote: str = Field(min_length=1, max_length=450)
-    priority: Priority
-    keywords: str = Field(default="", max_length=180)
-
-
 class Criteria(BaseModel):
-    requirements: list[Requirement] = Field(max_length=MAX_REQUIREMENTS)
+    requirements: list[Requirement] = Field(max_length=MAX_REQUIREMENTS + MAX_CONTEXT_ITEMS)
     language: str = "unknown"
 
 
@@ -61,6 +57,7 @@ class Match(BaseModel):
     explanation: str
     proposal: str = ""
     proposal_fact: str = ""
+    sub_checks: list[SubCheck] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def omit_gap_proposal(self):
@@ -76,27 +73,6 @@ class Draft(BaseModel):
     letter: str = Field(min_length=1)
 
 
-class MatchCorrection(BaseModel):
-    index: int
-    expected_status: Status
-    reason: str = Field(min_length=1)
-
-
-class ClaimCorrection(BaseModel):
-    field: Literal["resume", "letter", "proposal", "explanation"]
-    index: int | None = None
-    kind: Literal["unsupported_claim", "language_or_format", "requirement_gap"] = "unsupported_claim"
-    quote: str = Field(min_length=1, max_length=350)
-    reason: str = Field(min_length=1)
-
-
-class Audit(BaseModel):
-    match_corrections: list[MatchCorrection]
-    claim_corrections: list[ClaimCorrection]
-    needs_resume_update: bool = True
-    resume_reason: str = ""
-
-
 class State(TypedDict, total=False):
     text: str
     facts: dict[str, str]
@@ -105,6 +81,9 @@ class State(TypedDict, total=False):
     language: str
     criteria: list[str]
     priorities: list[Priority]
+    criterion_categories: list[Category]
+    criterion_sub_checks: list[list[str]]
+    vacancy_context: list[dict[str, str]]
     search_queries: list[str]
     criteria_limit_reached: bool
     ranked: list[list[str]]
@@ -119,6 +98,7 @@ class State(TypedDict, total=False):
     revision_stopped: bool
     revision_stop_reason: str
     review_reference_errors: list[str]
+    review_notes: list[dict]
     needs_resume_update: bool
     resume_reason: str
 
@@ -233,17 +213,20 @@ async def structured_reply(role, schema, messages):
 
 def preserve_explicit_skills(text, selected):
     found = {
-        entity for quote, item in selected.items() if item.priority == "required"
-        for entity in entities(quote)
+        entity for quote, item in selected.items()
+        if item.priority == "required" and item.category not in CONTEXT_CATEGORIES
+        for entity in named_technologies(quote)
     }
     promoted = {}
     for quote in explicit_required_clauses(text):
-        skills = entities(quote)
+        item = selected.get(quote)
+        if item and item.category in CONTEXT_CATEGORIES:
+            continue
+        skills = named_technologies(quote)
         if skills - found:
-            item = selected.get(quote)
             promoted[quote] = (
                 item.model_copy(update={"priority": "required"}) if item
-                else Requirement(quote=quote, priority="required")
+                else Requirement(quote=quote, priority="required", category="hard_skill")
             )
             found.update(skills)
     return promoted
@@ -253,7 +236,7 @@ async def extract(s):
     if s["mode"] == "demo":
         result = Criteria(
             requirements=[
-                Requirement(quote=quote, priority="required")
+                Requirement(quote=quote, priority="required", category="hard_skill")
                 for quote in (
                     "Нужен FastAPI.",
                     "Обязателен коммерческий опыт с Kubernetes.",
@@ -271,17 +254,22 @@ async def extract(s):
         result = await ask(
             "WRITER",
             Criteria,
-            f"Отбери до {MAX_REQUIREMENTS} проверяемых критериев с точными цитатами до 450 символов. "
-            "Просмотри объявление целиком. Включи жёсткие условия и явно обязательные навыки "
-            "из разных разделов, в том числе отдельный список инструментов, домен, язык, локацию, формат работы и разрешение "
-            "на работу, если они указаны. Затем включи ключевые задачи роли и отличающиеся желательные "
-            "условия. Разделяй самостоятельные навыки даже внутри одного предложения, если для них "
-            "нужны разные доказательства. Объединяй тесно связанные части одного навыка. "
-            "Длинный раздел обязанностей не должен вытеснять квалификации. Пропускай рекламное вступление, "
-            "общие фразы о культуре и повторения. priority: required для явных обязательных условий "
-            "или квалификации без оговорки, preferred для желательных, responsibility для обязанностей. "
-            "keywords: 3–6 ключевых слов из требования, включая русские эквиваленты английских "
-            "терминов для поиска по резюме, если они уместны. Язык отклика ru/en или unknown.",
+            f"Выдели до {MAX_REQUIREMENTS} требований и до {MAX_CONTEXT_ITEMS} пунктов контекста "
+            "с точными цитатами до 450 символов. Для каждого пункта укажи category. "
+            "hard_skill — требуемый навык, инструмент, образование или явно требуемый прошлый "
+            "опыт в домене; experience_duration — условие о стаже; management — опыт руководства; "
+            "responsibility — задача будущей роли; company_domain — описание продукта, компании "
+            "или её текущего стека; work_condition — удалённость, график, локация или формат договора. "
+            "Например, «компания из iGaming» описывает работодателя, а «опыт в iGaming обязателен» "
+            "описывает квалификацию кандидата. Удалённость в объявлении описывает формат вакансии. "
+            "В sub_checks укажи отдельные проверяемые части, дословно из quote. Для «TypeScript от 5 лет, "
+            "коммерческий опыт» выдели технологию, срок и коммерческий контекст. Для списка технологий "
+            "выдели каждый инструмент. Если условие допускает варианты через «или», сохрани "
+            "их в одном атоме. Для контекста оставь sub_checks пустым. "
+            "priority: required для обязательного опыта, preferred для желательного или общего "
+            "контекста, responsibility для обязанностей роли. Разделяй самостоятельные навыки. "
+            "keywords: 3–6 слов из требования, при необходимости с русскими эквивалентами "
+            "английских терминов. Язык отклика ru/en или unknown.",
             {"vacancy": source},
         )
     original = s["text"]
@@ -310,24 +298,29 @@ async def extract(s):
         language = "ru" if re.search(r"[А-Яа-яЁё]{3,}", s["text"]) else "en"
     supplements = preserve_explicit_skills(original, confirmed) if s["mode"] == "live" else {}
     confirmed = {**supplements, **{q: item for q, item in confirmed.items() if q not in supplements}}
-    order = {"required": 0, "preferred": 1, "responsibility": 2}
-    quotes = sorted(confirmed, key=lambda quote: order[confirmed[quote].priority])[:MAX_REQUIREMENTS]
-    priorities = [confirmed[quote].priority for quote in quotes]
+    selected, context = classify_requirements(confirmed)
+    if not selected:
+        trace.emit("Python", "Найден контекст вакансии, требования к кандидату отсутствуют", контекст=context)
+        raise ValueError("В описании не найдены проверяемые требования к кандидату.")
+    quotes = list(selected)[:MAX_REQUIREMENTS]
+    priorities = [selected[quote].priority for quote in quotes]
+    categories = [selected[quote].category for quote in quotes]
     trace.emit(
-        "Python", "Цитаты сверены с описанием вакансии",
-        подтверждено=len(quotes), восстановлены_явные_навыки=list(supplements),
-        язык=language, требования=dict(zip(quotes, priorities, strict=True)),
+        "Python", "Отделены контекст вакансии и критерии поиска",
+        критериев=len(quotes), контекст=context,
+        дублей=len(confirmed) - len(selected) - len(context),
+        восстановлены_явные_навыки=list(supplements), язык=language,
     )
     return {
         "criteria": quotes, "priorities": priorities, "language": language,
+        "criterion_categories": categories, "vacancy_context": context,
+        "criterion_sub_checks": [planned_checks(q, selected[q].sub_checks) for q in quotes],
         "search_queries": [
-            " ".join(part for part in (confirmed[quote].keywords.strip(), quote) if part)
+            " ".join(part for part in (selected[quote].keywords.strip(), quote) if part)
             for quote in quotes
         ],
-        "criteria_limit_reached": max(len(confirmed), len(result.requirements)) >= MAX_REQUIREMENTS,
+        "criteria_limit_reached": len(selected) >= MAX_REQUIREMENTS,
     }
-
-
 
 
 async def collect_evidence(facts, queries):
@@ -408,6 +401,51 @@ def constrain_matches(state, draft):
     return draft
 
 
+ATOMIC_INSTRUCTIONS = (
+    "Для каждого требования по индексу от 1 верни только оценки фиксированных sub_checks. "
+    "Перепиши название каждого атома без изменений. Для confirmed укажи ID одного подходящего факта. "
+    "Если подтверждения нет, ставь missing, а если источника недостаточно для вывода — needs_clarification. "
+    "Считай срок, тип опыта или масштаб только в контексте полного требования. "
+    "Условия про стаж и тип опыта применяй, когда они входят в проверяемый атом. "
+    "Например, два года разработки интерфейсов на TypeScript подтверждают атом TypeScript, "
+    "даже если атом от 5 лет не пройден. Оцени каждую часть по её собственной формулировке. "
+    "Не переноси стаж из другой технологии или проекта. Для reason достаточно одного короткого предложения. "
+    "Python вычисляет общий статус и список подтверждений. "
+)
+
+
+def atomic_results(state, draft):
+    evidence = available_evidence(state)
+    matches = []
+    for item in draft.matches:
+        index = item.index - 1
+        if 0 <= index < len(state["criteria"]):
+            checks = normalize_checks(
+                state["criterion_sub_checks"][index], item.sub_checks, evidence,
+                state["criteria"][index], state["language"],
+            )
+        else:
+            checks = []
+        confirmed = [check.fact_id for check in checks if check.status == "confirmed"]
+        status = "gap"
+        if confirmed:
+            status = "matched" if len(confirmed) == len(checks) else "partial"
+        match = Match(
+            index=item.index, status=status, facts=list(dict.fromkeys(confirmed)),
+            explanation=item.explanation, sub_checks=checks,
+            proposal=item.proposal, proposal_fact=item.proposal_fact,
+        )
+        source = proposal_source(match.model_dump())
+        if source and (unverified := named_technologies(match.proposal) - named_technologies(evidence[source])):
+            trace.emit(
+                "Python", "Правка исключена: технология отсутствует в исходном факте",
+                требование=item.index, факт=source, технологии=sorted(unverified),
+            )
+            match = match.model_copy(update={"proposal": "", "proposal_fact": ""})
+        matches.append(match)
+    return Draft(matches=matches, resume=draft.resume, letter=draft.letter)
+
+
 async def draft(s):
     if s["mode"] == "demo":
         result = Draft(
@@ -450,42 +488,46 @@ async def draft(s):
             letter="Здравствуйте! Создал API на FastAPI для обработки документов. В учебном проекте реализовал A2A.",
         )
     else:
+        atomic = bool(s.get("criterion_sub_checks"))
         result = await ask(
             "WRITER",
-            Draft,
+            AtomicDraft if atomic else Draft,
             EVIDENCE_RULES
-            + "Оцени каждое требование по индексам от 1. matched: факт подтверждает все существенные условия. "
-            "partial: прямой факт подтверждает конкретную часть, укажи недостающую часть. "
-            "Одна похожая технология или роль без общего подтверждённого условия — gap, facts пустой. "
-            "Для matched/partial укажи ID фактов и коротко перескажи подтверждённое действие из источника. "
+            + (ATOMIC_INSTRUCTIONS if atomic else
+               "Оцени каждое требование по индексам от 1. Верни статус, ссылки на факты и объяснение. ")
+            + "При неполном подтверждении укажи конкретно недостающую часть. "
             "Новые подробности в explanation добавлять нельзя. Покажи до трёх самых ценных "
-            "адаптаций: в proposal дай готовую замену исходной строки, если она лучше раскрывает "
-            "подтверждённый опыт для важного требования. В proposal_fact укажи ID одной исходной "
-            "строки для замены из списка facts. Сохраняй роль и период этой строки. "
-            "Не объединяй опыт разных ролей. Если полезной правки нет, оставь proposal пустым. "
+            "адаптаций: в proposal переформулируй подтверждённое действие из одной исходной строки. "
+            "В proposal_fact укажи ID этой строки. Сохраняй роль, стаж, проект и масштаб источника. "
+            "Если часть требования осталась пробелом, опиши только ту часть, которая подтверждена "
+            "выбранной строкой. Оставь proposal пустым, если переформулировка ничего не улучшает. "
             "Для gap правок нет, укажи в объяснении, какого конкретного подтверждения не хватает. "
             "В resume сначала выдели подтверждённый опыт, который ближе всего к задачам вакансии. "
             "Сохраняй факты даже если ключевое условие осталось пробелом. "
             "Сохраняй роль, проект и период источника. "
-            "Письмо на 2–4 коротких предложения на выбранном языке. Начни с подтверждённого опыта, "
-            "который ближе всего к ключевой обязанности вакансии. Возьми один конкретный пример; "
-            "выбери его по обязанностям должности и значимости требования для работодателя. "
-            "Без клише, перечисления стека, вымышленных достижений и подсчёта общего стажа. "
-            "Не приписывай технологии всему периоду работы или предыдущей роли.",
+            "В письме на выбранном языке кратко перескажи один уместный факт из facts. "
+            "Если факт уже краткий, можно процитировать его. Например, факт «использовал Docker "
+            "и Kubernetes для развёртывания» допускает эту формулировку без добавления CI/CD, "
+            "состава системы или среды облака. Достаточно одного предложения.",
             {
                 "criteria": s["criteria"],
                 "priorities": s.get("priorities", []),
                 "facts": available_evidence(s),
                 "candidate_ids": s["ranked"],
+                **({"sub_checks": s["criterion_sub_checks"]} if atomic else {}),
                 "language": s["language"],
             },
         )
-    result = constrain_matches(s, result)
+        if atomic:
+            result = atomic_results(s, result)
+    if not s.get("criterion_sub_checks") or s["mode"] == "demo":
+        result = constrain_matches(s, result)
     trace.emit(
         "Автор", "Готов черновик оценки по требованиям",
         оценки=[
             {"требование": match.index, "статус": match.status,
-             "факты": match.facts, "объяснение": match.explanation}
+             "факты": match.facts, "объяснение": match.explanation,
+             "атомы": [check.model_dump() for check in match.sub_checks]}
             for match in result.matches
         ],
     )
@@ -507,43 +549,6 @@ def invalid_evidence_matches(s):
     ]
 
 
-def review_findings(draft, review):
-    matches = {match["index"]: match for match in draft["matches"]}
-    texts = {
-        "resume": draft["resume"],
-        "letter": draft["letter"],
-        "proposal": "\n".join(match.get("proposal", "") for match in draft["matches"]),
-    }
-    fields = {"resume": "Раздел опыта", "letter": "Письмо", "proposal": "Правка резюме"}
-    labels = {"matched": "подтверждено", "partial": "частично", "gap": "нет данных"}
-    changes = []
-    reference_errors = []
-    for correction in review.match_corrections:
-        match = matches.get(correction.index)
-        if match is None:
-            reference_errors.append(
-                f"Ревьюер сослался на неизвестное требование {correction.index}."
-            )
-        elif match["status"] != correction.expected_status:
-            expected = labels[correction.expected_status]
-            changes.append(f"Требование {correction.index} · {expected}: {correction.reason}")
-    for correction in review.claim_corrections:
-        if correction.kind == "requirement_gap":
-            continue
-        quote = " ".join(correction.quote.split())
-        if correction.field == "explanation":
-            field = f"Объяснение требования {correction.index}"
-            text = matches.get(correction.index, {}).get("explanation", "")
-        else:
-            field = fields[correction.field]
-            text = texts[correction.field]
-        if quote and quote in " ".join(text.split()):
-            changes.append(f"{field}, «{quote}»: {correction.reason}")
-        else:
-            reference_errors.append(f"{field}: не найдена цитата, на которую сослался ревьюер.")
-    return list(dict.fromkeys(changes)), list(dict.fromkeys(reference_errors))
-
-
 async def audit(s):
     matches = s["draft"]["matches"]
     issues = []
@@ -559,36 +564,32 @@ async def audit(s):
     trace.emit("Python", "Проверены оценки и ссылки на факты", замечания=issues.copy())
     decision = {}
     if s["mode"] == "live":
+        evidence = available_evidence(s)
         review = await ask(
             "REVIEWER",
             Audit,
             EVIDENCE_RULES
-            + "Сверь оценки и их explanation, правки, раздел опыта и письмо с фактами, ролью, датами и языком. "
-            "Сверяй proposal с исходной строкой proposal_fact или единственным фактом оценки. "
-            "В match_corrections включай только оценки, где нужно поменять статус. Укажи index, "
-            "expected_status и конкретную причину изменения. Если текущий gap или partial уже обоснован, "
-            "сохраняй его и не добавляй в список. Смежный опыт считай частичным только при "
-            "подтверждённой части требования; обычная декомпозиция задач сама по себе не Scrum. "
-            "В claim_corrections указывай только фразу, которая сама делает неподтверждённое утверждение "
-            "(kind=unsupported_claim) или нарушает язык или формат (kind=language_or_format). "
-            "Если фраза точно передаёт факт, а вакансия требует более широкого опыта, "
-            "эту фразу оставь. Например, подтверждённое «разработал API» допустимо в резюме и письме, "
-            "даже если проектирование API подтверждено лишь частично. Широкое требование оценивается "
-            "через match_corrections, а не как ошибка текста. Если всё же описываешь такой пробел рядом "
-            "с корректной фразой, укажи kind=requirement_gap. "
-            "Укажи поле, точный фрагмент без внешних кавычек и причину. Для explanation укажи index "
-            "конкретного требования. Замечай неверные утверждения в explanation, даже если статус верен. "
-            "Не пересказывай требования "
-            "и не добавляй одобрительные комментарии. Если исправлений нет, оба списка пусты. "
-            "Отдельно реши needs_resume_update для исходного резюме. true только если есть "
-            "конкретная подтверждённая адаптация под вакансию. Пробел или ошибка черновика сами по себе "
-            "не требуют менять исходник. Обоснуй решение в resume_reason.",
+            + "Сверь оценки, включая атомы sub_checks, объяснения, правки и письмо с фактами, ролью и периодом. "
+            "Верни список issues с issue_type и comment. "
+            "unsupported_claim — цитата утверждает неподтверждённый факт. "
+            "role_mismatch — цитата переносит подтверждённый опыт в другую роль. "
+            "Для этих типов укажи field, точную quote без внешних кавычек, fact_id если применим, "
+            "и index если проверяешь explanation. Сверяй предложение с proposal_fact или единственным фактом. "
+            "status_disagreement — нужно изменить отдельную оценку. Если есть sub_checks, "
+            "укажи index, точный текст атома в quote и expected_atom_status. Итоговый статус вычисляет Python. "
+            "Одна отсутствующая часть не отменяет подтверждения других частей. "
+            "Для старого черновика без sub_checks укажи index и expected_status. "
+            "confirmed_gap — уже отражённый пробел или подтверждение частичного совпадения. "
+            "editorial_note — стилистика, формат или подтверждение корректной формулировки. "
+            "Если цитата соответствует факту, а вакансия требует более широкого опыта, это не unsupported_claim. "
+            "Например, подтверждённая разработка API остаётся верной фразой при пробеле в проектировании. "
+            "Отдельно заполни needs_resume_update и resume_reason для исходного резюме.",
             {
                 "criteria": s["criteria"], "priorities": s.get("priorities", []),
-                "facts": available_evidence(s), "draft": s["draft"], "language": s["language"],
+                "facts": evidence, "draft": s["draft"], "language": s["language"],
             },
         )
-        changes, reference_errors = review_findings(s["draft"], review)
+        changes, reference_errors, notes = review_findings(s["draft"], review, evidence)
         issues.extend(changes)
         issues.extend(reference_errors)
         reason = review.resume_reason.strip()
@@ -596,10 +597,12 @@ async def audit(s):
             "needs_resume_update": review.needs_resume_update or not reason,
             "resume_reason": reason,
             "review_reference_errors": reference_errors,
+            "review_notes": notes,
         }
         trace.emit(
             "Ревьюер", "Проверены совпадения и комплект отклика",
             замечания=changes,
+            заметки=notes,
             ссылки_не_прошли_проверку=reference_errors,
             нужно_адаптировать_резюме=decision["needs_resume_update"],
             обоснование=reason,
@@ -612,25 +615,27 @@ async def audit(s):
 
 
 async def revise(s):
+    atomic = bool(s.get("criterion_sub_checks"))
     try:
         updated = await ask(
             "WRITER",
-            Draft,
+            AtomicDraft if atomic else Draft,
             EVIDENCE_RULES
-            + "Доработай предыдущий комплект по замечаниям. Верни весь комплект с оценкой каждого требования. "
-            "Удали неподтверждённое утверждение из всех мест, где оно повторяется: explanation, "
-            "proposal, resume и letter. Если возможно, замени его конкретным подтверждённым действием. "
-            "При недостатке данных меняй matched на partial или gap. "
-            "Для gap оставляй facts, proposal и proposal_fact пустыми. У правки должен быть один исходный факт. Не добавляй опыт и не меняй роль, даты или язык. Не суммируй стаж. Удали неподтверждённые сроки и технологии из письма.",
+            + (ATOMIC_INSTRUCTIONS if atomic else
+               "Сохрани перечень требований и пересчитай явно ошибочные статусы. ")
+            + "Доработай весь предыдущий комплект по замечаниям. "
+            "Удали неподтверждённые утверждения из объяснения, правок, опыта и письма. "
+            "Привязывай правки к подтверждённому исходному факту и сохраняй роль, даты и язык.",
             {
                 "criteria": s["criteria"],
+                **({"sub_checks": s["criterion_sub_checks"]} if atomic else {}),
                 "facts": available_evidence(s),
                 "language": s["language"],
                 "draft": s["draft"],
                 "issues": [issue for issue in s["issues"] if issue not in s.get("review_reference_errors", [])],
             },
         )
-        draft = constrain_matches(s, updated).model_dump()
+        draft = (atomic_results(s, updated) if atomic else constrain_matches(s, updated)).model_dump()
     except (APIConnectionError, APIStatusError, ValidationError, OutputParserException):
         trace.emit("LangGraph", "Доработка остановлена после ошибки автора")
         return {

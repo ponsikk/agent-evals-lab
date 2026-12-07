@@ -12,7 +12,9 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage
 
 from lab import vacancy_facts, web
-from lab.vacancy_flow import Audit, Criteria, Draft, Match, MatchCorrection, Requirement
+from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
+from lab.vacancy_flow import Criteria, Requirement
+from lab.vacancy_review import Audit, ReviewIssue
 from lab.vacancy_links import parse_posting, public_page, read_vacancy_link
 
 
@@ -160,9 +162,9 @@ class VacancyLinks(unittest.TestCase):
             "watch": "true",
             "ref": "https://app.rvc.global/vacancy/view/example-1?tag=private-link-parameter",
         }
-        draft = Draft(
-            matches=[Match(
-                index=1, status="matched", facts=["F1"],
+        draft = AtomicDraft(
+            matches=[AtomicMatch(
+                index=1, sub_checks=[SubCheck(check="Python", status="confirmed", fact_id="F1")],
                 explanation="Python указан в профиле", proposal="Разрабатываю API на Python",
             )],
             resume="Разрабатываю API на Python",
@@ -170,13 +172,10 @@ class VacancyLinks(unittest.TestCase):
         )
         responses = [
             OutputParserException("Ответ первого запроса не разобран"),
-            Criteria(requirements=[Requirement(quote=quote, priority="required")], language="ru"),
+            Criteria(requirements=[Requirement(quote=quote, priority="required", category="hard_skill")], language="ru"),
             draft,
             Audit(
-                match_corrections=[
-                    MatchCorrection(index=1, expected_status="matched", reason="Python подтверждён")
-                ],
-                claim_corrections=[],
+                issues=[ReviewIssue(issue_type="editorial_note", index=1, comment="Python подтверждён")],
                 needs_resume_update=False,
                 resume_reason="Достаточно письма",
             ),

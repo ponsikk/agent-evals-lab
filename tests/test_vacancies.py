@@ -12,12 +12,13 @@ from zipfile import ZipFile
 from fastapi.testclient import TestClient
 
 from lab import storage, vacancy_facts, web
+from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
 from lab.vacancy_flow import (
-    Audit, ClaimCorrection, Criteria, Draft, Match, MatchCorrection, Requirement,
-    constrain_matches, preserve_explicit_skills, review_findings,
+    Criteria, Draft, Match, Requirement, constrain_matches, preserve_explicit_skills,
 )
 from lab.vacancy_graph import entities, evidence_paths
 from lab.vacancy_requirements import qualification_source
+from lab.vacancy_review import Audit, ReviewIssue, review_findings
 from lab.vacancy_sources import rvc_link, telegram_message
 from lab.vacancy_tools import evidence_session
 from lab.vacancy_word import DOCUMENT, WORD, apply_edits
@@ -101,7 +102,7 @@ class JobEvidence(unittest.TestCase):
             "Опыт с Qdrant будет плюсом."
         )
         first = "Обязательно: проектирование API на FastAPI"
-        picked = {first: Requirement(quote=first, priority="required")}
+        picked = {first: Requirement(quote=first, priority="required", category="hard_skill")}
         added = preserve_explicit_skills(text, picked)
         self.assertEqual(list(added), ["работа с PostgreSQL."])
         self.assertEqual(added["работа с PostgreSQL."].priority, "required")
@@ -137,18 +138,17 @@ class JobEvidence(unittest.TestCase):
             "letter": "Руководил международной\nкомандой",
         }
         review = Audit(
-            match_corrections=[
-                MatchCorrection(index=1, expected_status="gap", reason="Опыт не указан"),
-                MatchCorrection(index=2, expected_status="partial", reason="Подтверждена часть"),
-            ],
-            claim_corrections=[
-                ClaimCorrection(
-                    field="letter", quote="Руководил международной командой", reason="Не подтверждено"
+            issues=[
+                ReviewIssue(issue_type="status_disagreement", index=1, expected_status="gap", comment="Опыт не указан"),
+                ReviewIssue(issue_type="status_disagreement", index=2, expected_status="partial", comment="Подтверждена часть"),
+                ReviewIssue(
+                    issue_type="unsupported_claim",
+                    field="letter", quote="Руководил международной командой", comment="Не подтверждено"
                 ),
-                ClaimCorrection(field="resume", quote="Управлял бюджетом", reason="Не подтверждено"),
+                ReviewIssue(issue_type="unsupported_claim", field="resume", quote="Управлял бюджетом", comment="Не подтверждено"),
             ],
         )
-        issues, reference_errors = review_findings(draft, review)
+        issues, reference_errors, _ = review_findings(draft, review, {})
         self.assertEqual(len(issues), 2)
         self.assertIn("Требование 2 · частично", issues[0])
         self.assertIn("Письмо, «Руководил международной командой»", issues[1])
@@ -163,15 +163,16 @@ class JobEvidence(unittest.TestCase):
             "letter": text,
         }
         review = Audit(
-            match_corrections=[],
-            claim_corrections=[
-                ClaimCorrection(
-                    field="letter", kind="requirement_gap", quote=text,
-                    reason="Факт подтверждает разработку, но не проектирование.",
+            issues=[
+                ReviewIssue(
+                    issue_type="confirmed_gap", field="letter", quote=text,
+                    comment="Факт подтверждает разработку, но не проектирование.",
                 ),
             ],
         )
-        self.assertEqual(review_findings(draft, review), ([], []))
+        issues, reference_errors, notes = review_findings(draft, review, {})
+        self.assertEqual((issues, reference_errors), ([], []))
+        self.assertEqual(notes[0]["issue_type"], "confirmed_gap")
 
     def test_review_checks_explanation_even_when_match_status_is_correct(self):
         draft = {
@@ -183,19 +184,20 @@ class JobEvidence(unittest.TestCase):
             "letter": "Создал поиск по документам",
         }
         review = Audit(
-            match_corrections=[],
-            claim_corrections=[
-                ClaimCorrection(
+            issues=[
+                ReviewIssue(
+                    issue_type="unsupported_claim",
                     field="explanation", index=2, quote="маршрутизацию запросов",
-                    reason="Факт подтверждает только поиск по документам",
+                    comment="Факт подтверждает только поиск по документам",
                 ),
-                ClaimCorrection(
+                ReviewIssue(
+                    issue_type="unsupported_claim",
                     field="explanation", index=1, quote="маршрутизацию запросов",
-                    reason="Указан неверный критерий",
+                    comment="Указан неверный критерий",
                 ),
             ],
         )
-        issues, reference_errors = review_findings(draft, review)
+        issues, reference_errors, _ = review_findings(draft, review, {})
         self.assertEqual(len(issues), 1)
         self.assertIn("Объяснение требования 2", issues[0])
         self.assertEqual(len(reference_errors), 1)
@@ -301,16 +303,15 @@ class JobEvidence(unittest.TestCase):
             async def judge(role, schema, instruction, data):
                 if schema is Criteria:
                     return Criteria(
-                        requirements=[Requirement(quote="Нужен GraphRAG", priority="required")],
+                        requirements=[Requirement(quote="Нужен GraphRAG", priority="required", category="hard_skill")],
                         language="ru",
                     )
-                if schema is Draft:
-                    return Draft(
+                if schema is AtomicDraft:
+                    return AtomicDraft(
                         matches=[
-                            Match(
+                            AtomicMatch(
                                 index=1,
-                                status="matched",
-                                facts=["F8"],
+                                sub_checks=[SubCheck(check="GraphRAG", status="confirmed", fact_id="F8")],
                                 explanation="Вымышленная ссылка",
                             )
                         ],
@@ -321,11 +322,15 @@ class JobEvidence(unittest.TestCase):
                         letter="Владею GraphRAG",
                     )
                 return Audit(
-                    match_corrections=[
-                        MatchCorrection(index=1, expected_status="gap", reason="Графовый опыт не подтверждён")
-                    ],
-                    claim_corrections=[
-                        ClaimCorrection(field="letter", quote="Владею GraphRAG", reason="В фактах указан только RAG")
+                    issues=[
+                        ReviewIssue(
+                            issue_type="status_disagreement", index=1, expected_status="gap",
+                            comment="Графовый опыт не подтверждён",
+                        ),
+                        ReviewIssue(
+                            issue_type="unsupported_claim", field="letter",
+                            quote="Владею GraphRAG", comment="В фактах указан только RAG",
+                        ),
                     ],
                     needs_resume_update=False,
                     resume_reason="Добавлять графовый опыт оснований нет.",
@@ -344,7 +349,7 @@ class JobEvidence(unittest.TestCase):
             self.assertEqual(c.get("/vacancies").text.count("Базовый факт"), 2)
             bad = live.headers["location"]
             report = c.get(bad).text
-            self.assertIn("Недействительная ссылка", report)
+            self.assertIn("GraphRAG · Нужно уточнить", report)
             self.assertIn("Обязательно", report)
             self.assertNotIn("Некорректная правка", report)
             self.assertIn("Проверки агента · 2", report)

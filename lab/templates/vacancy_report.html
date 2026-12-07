@@ -19,7 +19,13 @@
 {% endif %}
 {% if s.eval_result %}<section><h2>Eval соответствия · {{ s.eval_result.passed }} / {{ s.eval_result.total }}</h2><p>{{ 'Учебный прогон с фиксированными ответами.' if s.mode == 'demo' else 'Ответы настроенной модели на синтетическом профиле.' }} Проверяются статус и ссылки на факты.</p>
 {% for row in s.eval_result.rows %}<p>{{ 'PASS' if row.passed else 'FAIL' }} · {{ row.criterion }} · эталон {{ row.expected }} {{ row.expected_ids|join(', ') }} · результат {{ row.actual }} {{ row.actual_ids|join(', ') }}</p>{% endfor %}</section>{% endif %}
+{% if s.vacancy_context %}
+<section><h2>Контекст вакансии</h2>
+<ul>{% for item in s.vacancy_context %}<li>{{ item.quote }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
 {% set labels = {'required':'Обязательно','preferred':'Желательно','responsibility':'Обязанность'} %}
+{% set atom_labels = {'confirmed':'Подтверждено','missing':'Нет данных','needs_clarification':'Нужно уточнить'} %}
 {% set statuses = {'matched':'Подтверждено','partial':'Частично','gap':'Нет данных'} %}
 {% set has_proposals = s.draft.matches | selectattr('proposal', 'defined') | selectattr('proposal') | list %}
 {% if has_proposals %}
@@ -49,7 +55,11 @@
 {% for m in s.draft.matches | sort(attribute='index') %}
 <tr>
 <td>{% if s.priorities and 1 <= m.index <= s.priorities|length %}<small>{{ labels[s.priorities[m.index-1]] }}</small>{% endif %}{{ s.criteria[m.index-1] if 1 <= m.index <= s.criteria|length else 'Неизвестный критерий' }}</td>
-<td><strong>{{ statuses[m.status] }}</strong><small>{{ m.explanation }}</small></td>
+<td><strong>{{ statuses[m.status] }}</strong><small>{{ m.explanation }}</small>
+{% if m.sub_checks %}<ul>{% for atom in m.sub_checks %}
+<li>{{ atom.check }} · {{ atom_labels[atom.status] }}{% if atom.fact_id %} · {{ atom.fact_id }}{% endif %}
+{% if atom.reason %}<small>{{ atom.reason }}</small>{% endif %}</li>
+{% endfor %}</ul>{% endif %}</td>
 <td>{% for f in m.facts %}<small>{{ f }} · {{ s.facts.get(f,'ID не найден') }}</small>{% else %}—{% endfor %}</td>
 </tr>
 {% endfor %}

@@ -1,0 +1,98 @@
+"""Regression tests for compound criteria using fixed model output."""
+
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from lab.vacancy_flow import draft, extract
+
+STACK = "Опыт с Docker, Kubernetes и AWS."
+
+
+class VacancyAtomicChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_extract_keeps_each_named_tool_even_if_model_omits_one(self):
+        payload = {"language": "ru", "requirements": [{
+            "quote": STACK, "priority": "required", "category": "hard_skill",
+            "sub_checks": ["Docker", "Kubernetes"],
+        }]}
+        with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+            ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+            result = await extract({"mode": "live", "text": STACK, "language": "auto"})
+        self.assertEqual(result["criterion_sub_checks"], [["Docker", "Kubernetes", "AWS"]])
+
+    async def test_extract_keeps_alternative_experience_paths_together(self):
+        quote = "От 3 лет с Java или от 5 лет с Python."
+        payload = {"language": "ru", "requirements": [{
+            "quote": quote, "priority": "required", "category": "experience_duration",
+            "sub_checks": ["3 лет", "Java", "5 лет", "Python"],
+        }]}
+        with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+            ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+            result = await extract({"mode": "live", "text": quote, "language": "auto"})
+        self.assertEqual(result["criterion_sub_checks"], [[quote]])
+
+    async def test_extract_restores_the_required_stack_from_a_truncated_quote(self):
+        payload = {"language": "ru", "requirements": [{
+            "quote": "Опыт с Docker, Kubernetes", "priority": "required", "category": "hard_skill",
+            "sub_checks": ["Docker", "Kubernetes"],
+        }]}
+        with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+            ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+            result = await extract({"mode": "live", "text": f"Обязательно: {STACK}", "language": "auto"})
+        self.assertEqual(result["criteria"], [STACK])
+        self.assertEqual(result["criterion_sub_checks"], [["Docker", "Kubernetes", "AWS"]])
+
+    async def test_partial_match_cannot_add_unverified_technology_to_edit(self):
+        state = {
+            "mode": "live", "language": "ru", "criteria": [STACK],
+            "criterion_sub_checks": [["Docker", "Kubernetes", "AWS"]],
+            "facts": {"F1": "Использовал Docker и Kubernetes."}, "ranked": [["F1"]],
+        }
+        payload = {
+            "matches": [{
+                "index": 1, "explanation": "Оценка опыта", "proposal_fact": "F1",
+                "proposal": "Использовал Docker и Kubernetes в AWS.",
+                "sub_checks": [
+                    {"check": skill, "status": "confirmed", "fact_id": "F1"}
+                    for skill in ("Docker", "Kubernetes", "AWS")
+                ],
+            }],
+            "resume": "Опыт работы", "letter": "Готов обсудить",
+        }
+        with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+            ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+            result = await draft(state)
+        match = result["draft"]["matches"][0]
+        self.assertEqual(match["status"], "partial")
+        self.assertEqual(match["sub_checks"][2]["status"], "needs_clarification")
+        self.assertIsNone(match["sub_checks"][2]["fact_id"])
+        self.assertFalse(match["proposal"])
+        self.assertFalse(match["proposal_fact"])
+
+    async def test_status_is_computed_from_confirmed_atoms(self):
+        state = {
+            "mode": "live", "language": "ru", "criteria": [STACK],
+            "criterion_sub_checks": [["Docker", "Kubernetes", "AWS"]],
+            "facts": {"F1": "Использовал Docker и Kubernetes.", "F2": "Деплоил в AWS."},
+            "ranked": [["F1", "F2"]],
+        }
+        docker = {"check": "Docker", "status": "confirmed", "fact_id": "F1"}
+        kube = {"check": "Kubernetes", "status": "confirmed", "fact_id": "F1"}
+        unknown = {"check": "AWS", "status": "confirmed", "fact_id": "F9"}
+        aws = {"check": "AWS", "status": "confirmed", "fact_id": "F2"}
+        for replies, expected, statuses, refs in (
+            ([docker, kube, unknown], "partial", ["confirmed", "confirmed", "needs_clarification"], ["F1"]),
+            ([docker, kube, aws], "matched", ["confirmed"] * 3, ["F1", "F2"]),
+            ([], "gap", ["needs_clarification"] * 3, []),
+        ):
+            with self.subTest(expected=expected):
+                payload = {
+                    "matches": [{"index": 1, "explanation": "Оценка опыта", "sub_checks": replies}],
+                    "resume": "Опыт работы", "letter": "Готов обсудить",
+                }
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+                    result = await draft(state)
+                match = result["draft"]["matches"][0]
+                self.assertEqual(match["status"], expected)
+                self.assertEqual(match["facts"], refs)
+                self.assertEqual([check["status"] for check in match["sub_checks"]], statuses)

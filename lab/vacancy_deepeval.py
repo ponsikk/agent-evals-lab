@@ -17,7 +17,7 @@ from deepeval.models import OpenRouterModel
 from deepeval.test_case import LLMTestCase, SingleTurnParams as Param
 
 from . import storage, vacancy_facts
-from .vacancy_eval_cases import CASES
+from .vacancy_eval_cases import CASES, check_regressions, contains_term
 from .vacancy_flow import workflow
 
 
@@ -135,11 +135,11 @@ def live(judge, cases):
                 {"requirements": state["criteria"], "draft": state["draft"]}, ensure_ascii=False
             )
             required = [
-                quote.casefold() for quote, priority in
+                quote for quote, priority in
                 zip(state["criteria"], state["priorities"], strict=True)
                 if priority == "required"
             ]
-            missing = [term for term in case.required_terms if not any(term.casefold() in q for q in required)]
+            missing = [term for term in case.required_terms if not any(contains_term(q, term) for q in required)]
             verdicts = {
                 quote.casefold(): match["status"]
                 for match in state["draft"]["matches"]
@@ -157,6 +157,8 @@ def live(judge, cases):
                 "unexpected_statuses": mismatches,
                 "missing_required_terms": missing,
                 "requirements": state["criteria"],
+                "vacancy_context": state.get("vacancy_context", []),
+                "regression_issues": check_regressions(case, state),
                 "candidate_fact_ids": state["ranked"],
                 "draft": state["draft"],
                 "metrics": [measure(metric, case, output) for metric in metrics(judge)],
@@ -197,6 +199,7 @@ def main():
         not row.get("workflow_error")
         and not row.get("missing_required_terms")
         and not row.get("unexpected_statuses")
+        and not row.get("regression_issues")
         and not row["blocking_review_issues"]
         and all(metric["ok"] for metric in row["metrics"])
         for row in results.values()
