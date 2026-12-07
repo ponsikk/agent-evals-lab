@@ -8,8 +8,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from lab import web
-from lab.vacancy_flow import Audit, Criteria, Draft, Match, SearchDecision
+from lab.vacancy_flow import Audit, Criteria, Draft, Match, Requirement
 from lab.vacancy_graph import entities, evidence_paths
+from lab.vacancy_requirements import qualification_source
 from lab.vacancy_sources import rvc_link, telegram_message
 
 
@@ -39,6 +40,25 @@ class JobEvidence(unittest.TestCase):
             ]
         )
         self.assertEqual(result["passed"], 0)
+
+    def test_qualification_sections_focus_extraction(self):
+        source = qualification_source(
+            "Our team is proud of its craft.\n"
+            "Core responsibilities and success metrics\n"
+            "Deliver world-class work.\n"
+            "Qualifications & experience\nRequired:\n"
+            "Director experience in an agency.\n"
+            "Experience leading a cross-functional team.\n"
+            "Preferred:\nIndustry awards.\n"
+            "Technical capabilities\nFigma and Sketch.\n"
+            "Creative Competencies\nShow pride and passion."
+        )
+        self.assertNotIn("craft", source)
+        self.assertNotIn("world-class", source)
+        self.assertNotIn("passion", source)
+        self.assertLess(source.index("Director experience"), source.index("Figma"))
+        self.assertLess(source.index("Figma"), source.index("Industry awards"))
+        self.assertEqual(qualification_source("Нужен Python."), "Нужен Python.")
 
     def test_sources(self):
         self.assertEqual(
@@ -89,6 +109,10 @@ class JobEvidence(unittest.TestCase):
             path = response.headers["location"]
             result = c.get(path)
             self.assertIn("Требование → PostgreSQL → F3", result.text)
+            trace = result.text.split("<summary>Этапы выполнения</summary>", 1)[1]
+            trace = trace.split("</ol>", 1)[0]
+            self.assertEqual(trace.count("Решение об уточняющем поиске"), 2)
+            self.assertLess(trace.index("Извлечение требований"), trace.index("Ревью"))
             self.assertEqual(c.get(path + "/export/letter").status_code, 409)
             self.assertEqual(
                 c.post(path + "/approve", follow_redirects=False).status_code, 303
@@ -97,9 +121,10 @@ class JobEvidence(unittest.TestCase):
 
             async def judge(role, schema, instruction, data):
                 if schema is Criteria:
-                    return Criteria(quotes=["Нужен GraphRAG"], language="ru")
-                if schema is SearchDecision:
-                    return SearchDecision(index=0, query="", reason="Достаточно данных")
+                    return Criteria(
+                        requirements=[Requirement(quote="Нужен GraphRAG", priority="required")],
+                        language="ru",
+                    )
                 if schema is Draft:
                     return Draft(
                         matches=[
@@ -110,7 +135,10 @@ class JobEvidence(unittest.TestCase):
                                 explanation="Вымышленная ссылка",
                             )
                         ],
-                        resume="Эксперт по GraphRAG",
+                        resume=(
+                            "Проверенный текст GraphRAG" if "draft" in data
+                            else "Эксперт по GraphRAG"
+                        ),
                         letter="Владею GraphRAG",
                     )
                 return Audit(issues=["Графовый опыт не подтверждён"])
@@ -127,5 +155,9 @@ class JobEvidence(unittest.TestCase):
                 )
             self.assertEqual(c.get("/vacancies").text.count("Базовый факт"), 2)
             bad = live.headers["location"]
-            self.assertIn("Недействительная ссылка", c.get(bad).text)
+            report = c.get(bad).text
+            self.assertIn("Недействительная ссылка", report)
+            self.assertIn("Обязательно", report)
+            self.assertNotIn("Некорректная правка", report)
+            self.assertIn("Проверки агента · 2", report)
             self.assertEqual(c.post(bad + "/approve").status_code, 409)

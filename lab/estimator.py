@@ -5,7 +5,7 @@ import sys
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from pydantic import BaseModel, Field
@@ -206,6 +206,11 @@ async def estimate(data: EstimateInput, context_id: str | None = None):
     return dict(totals, tools=events)
 
 
+async def wait_for_disconnect(request: Request):
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 @app.post("/a2a")
 async def rpc(request: Request):
     body = await request.json()
@@ -225,10 +230,22 @@ async def rpc(request: Request):
         data = EstimateInput.model_validate(message["parts"][0]["data"])
     except (KeyError, IndexError, TypeError, ValueError):
         return error(-32602, "Invalid estimate input")
+    operation = asyncio.create_task(estimate(data, message.get("contextId")))
+    disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
-        result = await estimate(data, message.get("contextId"))
+        done, _ = await asyncio.wait(
+            {operation, disconnect}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if operation not in done:
+            return Response(status_code=499)
+        result = operation.result()
     except Exception as exc:  # noqa: BLE001 -- convert service failures to JSON-RPC errors
         return error(-32603, f"Ошибка расчёта ({type(exc).__name__})")
+    finally:
+        for task in (operation, disconnect):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(operation, disconnect, return_exceptions=True)
     artifact = {
         "artifactId": str(uuid4()),
         "name": "estimate",

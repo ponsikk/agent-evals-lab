@@ -7,7 +7,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 import webview
 
@@ -48,14 +49,50 @@ def docker(root: Path, *args: str, timeout: int = 120) -> str:
     return result.stdout.strip()
 
 
-def start_stack() -> str:
+def start_stack(progress) -> str:
     root = repository()
+
+    def stage(title, detail, *args, timeout):
+        progress(title, detail)
+        try:
+            return docker(root, *args, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            output = (exc.output or b"").decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"{title}: превышен лимит ожидания ({timeout} с).\n{output[-2500:].strip()}"
+            ) from exc
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(f"{title}\n{exc}") from exc
+
     try:
-        docker(root, "info", "--format", "{{.ServerVersion}}", timeout=20)
+        stage(
+            "Проверяем Docker",
+            "Проверяем, отвечает ли Docker Desktop.",
+            "info", "--format", "{{.ServerVersion}}", timeout=20,
+        )
     except RuntimeError:
-        docker(root, "desktop", "start", timeout=180)
-    docker(root, "compose", "up", "--build", "-d", "--wait", timeout=1200)
-    binding = docker(root, "compose", "port", "web", "8000")
+        stage(
+            "Запускаем Docker Desktop",
+            "Ждём запуска Docker Engine.",
+            "desktop", "start", timeout=180,
+        )
+    stage(
+        "Готовим образ лаборатории",
+        "Docker проверяет кеш сборки. Если нужных слоёв нет, он скачает образы и установит зависимости.",
+        # An attestation changes the local image ID even for a cached build.
+        "compose", "build", "--provenance=false", "web", timeout=1200,
+    )
+    stage(
+        "Ждём готовности сервисов",
+        "Compose запускает Qdrant, сметчик и веб-приложение, затем проверяет их состояние.",
+        "compose", "up", "--no-build", "-d", "--wait", "--wait-timeout", "180",
+        timeout=240,
+    )
+    binding = stage(
+        "Открываем лабораторию",
+        "Проверяем опубликованный локальный адрес.",
+        "compose", "port", "web", "8000", timeout=20,
+    )
     host, _, port = binding.rpartition(":")
     if host != "127.0.0.1" or not port.isdigit() or not 0 < int(port) < 65536:
         raise RuntimeError("Compose должен опубликовать web на 127.0.0.1.")
@@ -67,16 +104,30 @@ def start_stack() -> str:
     return url
 
 
-def page(title, detail):
+def page(title, detail, *, loading=False):
+    timer = """<p id="elapsed"></p><script>
+    const started = performance.now();
+    setInterval(() => {
+        document.getElementById("elapsed").textContent =
+            "Время запуска: " + Math.floor((performance.now() - started) / 1000) + " с";
+    }, 1000);
+    </script>""" if loading else ""
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><style>
     body{{background:#101816;color:#e5ede9;font:16px/1.5 'Segoe UI',sans-serif;margin:9%}}
     h1{{font-size:32px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}}
-    </style><h1>{html.escape(title)}</h1><pre>{html.escape(detail)}</pre></html>"""
+    </style><main aria-live="polite"><h1 id="stage">{html.escape(title)}</h1>
+    <pre id="detail">{html.escape(detail)}</pre></main>{timer}</html>"""
 
 
-def connect(window):
+def connect(window, session=None):
+    def progress(title, detail):
+        window.evaluate_js(
+            'document.getElementById("stage").textContent = ' + json.dumps(title)
+            + '; document.getElementById("detail").textContent = ' + json.dumps(detail)
+        )
+
     try:
-        url = start_stack()
+        url = start_stack(progress)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         window.load_html(
             page(
@@ -85,6 +136,9 @@ def connect(window):
             )
         )
         return
+    if session is not None:
+        session["url"] = url
+        url += "/desktop/open/" + session["id"]
     window.load_url(url)
 
 
@@ -94,7 +148,8 @@ def main():
         TITLE,
         html=page(
             "Запускаем лабораторию",
-            "Docker готовит сервисы. При первом запуске загружаются образы.",
+            "Проверяем окружение.",
+            loading=True,
         ),
         width=1200,
         height=840,
@@ -102,10 +157,24 @@ def main():
         background_color="#101816",
         text_select=True,
     )
+    session = {"id": uuid4().hex}
+
+    def stop_runs():
+        url = session.get("url")
+        if not url:
+            return
+        try:
+            request = Request(url + "/desktop/close/" + session["id"], method="POST")
+            with build_opener(ProxyHandler({})).open(request, timeout=3):
+                session.pop("url", None)
+        except OSError:
+            return
+
+    window.events.closing += stop_runs
     try:
         webview.start(
             connect,
-            window,
+            (window, session),
             gui="edgechromium",
             private_mode=False,
             storage_path=str(
@@ -120,6 +189,8 @@ def main():
             0x10,
         )
         raise
+    finally:
+        stop_runs()
 
 
 if __name__ == "__main__":

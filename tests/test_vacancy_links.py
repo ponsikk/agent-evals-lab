@@ -4,11 +4,15 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
+from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import AIMessage
 
 from lab import web
+from lab.vacancy_flow import Audit, Criteria, Draft, Match, Requirement
 from lab.vacancy_links import parse_posting, public_page, read_vacancy_link
 
 
@@ -27,6 +31,44 @@ class VacancyLinks(unittest.TestCase):
         self.assertEqual(parse_posting(html), ("Engineer", "Python\nSQL"))
         with self.assertRaises(ValueError):
             parse_posting(html + html)
+
+    def test_rvc_stream_resolves_the_exact_record_and_byte_length(self):
+        text = "<p>Разработка платформы</p>\n<p>FastAPI и React</p>"
+        record = {
+            "vacancy": {
+                "maskedId": "sample-99",
+                "position": "Tech Lead",
+                "sourceDescription": "$ab",
+            }
+        }
+        stream = f"ab:T{len(text.encode()):x},{text}12:{json.dumps(record)}\n"
+        body = "<script>self.__next_f.push(" + json.dumps([1, stream]) + ")</script>"
+        self.assertEqual(
+            parse_posting(body, "sample-99"),
+            ("Tech Lead", "Разработка платформы\nFastAPI и React"),
+        )
+        with self.assertRaises(ValueError):
+            parse_posting(body, "other-99")
+
+    def test_rvc_catalog_link_resolves_to_selected_posting(self):
+        card = {"vacancy": {
+            "maskedId": "team-lead-727513",
+            "position": "Team Lead",
+            "sourceDescription": "<p>Опыт руководства командой.</p>",
+        }}
+        body = "<script>self.__next_f.push(" + json.dumps([1, f"1:{json.dumps(card)}\n"]) + ")</script>"
+        catalog = "https://app.rvc.global/jobs?view=all&salaryFloor=off&job=team-lead-727513"
+        direct = "https://app.rvc.global/vacancy/view/team-lead-727513"
+        with patch("lab.vacancy_links.public_page", new_callable=AsyncMock, return_value=body) as fetch:
+            result = asyncio.run(read_vacancy_link(catalog, include_action=True))
+            self.assertEqual(
+                result, ("Team Lead", "Опыт руководства командой.", {"kind": "rvc", "url": direct})
+            )
+            self.assertEqual(fetch.await_args.args[1], direct)
+            for url in (catalog + "&job=other", catalog.replace("team-lead-727513", "../other")):
+                with self.assertRaisesRegex(ValueError, "не выбрана одна вакансия"):
+                    asyncio.run(read_vacancy_link(url))
+            self.assertEqual(fetch.await_count, 1)
 
     def test_private_address(self):
         with self.assertRaises(ValueError):
@@ -73,7 +115,11 @@ class VacancyLinks(unittest.TestCase):
             self.assertIn(data["ref"], failure.text)
             run.assert_not_awaited()
             fetch.side_effect = None
-            fetch.return_value = ("Инженер", "Нужен Python")
+            fetch.return_value = (
+                "Инженер",
+                "Нужен Python",
+                {"kind": "telegram", "url": "https://t.me/recruiter"},
+            )
             run.return_value = {
                 "draft": {
                     "matches": [],
@@ -85,6 +131,7 @@ class VacancyLinks(unittest.TestCase):
             }
             result = c.post("/vacancies/analyze", data=data)
             self.assertIn("Готовое письмо", result.text)
+            self.assertIn("Открыть Telegram", result.text)
             self.assertEqual(
                 run.await_args.args[0],
                 {
@@ -94,3 +141,90 @@ class VacancyLinks(unittest.TestCase):
                     "language": "auto",
                 },
             )
+
+
+    def test_rvc_activity_tracks_models_and_source_errors(self):
+        title = "Инженер"
+        quote = "Нужен Python"
+        vacancy = {"vacancy": {
+            "maskedId": "example-1", "position": title, "sourceDescription": quote,
+        }}
+        stream = "1:" + json.dumps(vacancy) + "\n"
+        body = "<script>self.__next_f.push(" + json.dumps([1, stream]) + ")</script>"
+        data = {
+            "mode": "live",
+            "source": "link",
+            "watch": "true",
+            "ref": "https://app.rvc.global/vacancy/view/example-1?tag=private-link-parameter",
+        }
+        draft = Draft(
+            matches=[Match(
+                index=1, status="matched", facts=["F1"],
+                explanation="Python указан в профиле", proposal="Разрабатываю API на Python",
+            )],
+            resume="Разрабатываю API на Python",
+            letter="Готов обсудить опыт разработки API.",
+        )
+        responses = [
+            OutputParserException("Ответ первого запроса не разобран"),
+            Criteria(requirements=[Requirement(quote=quote, priority="required")], language="ru"),
+            draft,
+            Audit(issues=[], needs_resume_update=False, resume_reason="Достаточно письма"),
+        ]
+        raw = AIMessage(content="", usage_metadata={"input_tokens": 15, "output_tokens": 3, "total_tokens": 18})
+        mock_llm = Mock()
+        mock_llm.with_structured_output.return_value.ainvoke = AsyncMock(side_effect=[
+            {
+                "raw": raw,
+                "parsed": response if not isinstance(response, Exception) else None,
+                "parsing_error": response if isinstance(response, Exception) else None,
+            }
+            for response in responses
+        ])
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {
+                "LAB_DB": str(Path(tmp) / "db"),
+                "ACTIVITY_DB": str(Path(tmp) / "events"),
+                "MODEL_API_KEY": "private-test-key",
+                "WRITER_MODEL": "qwen/qwen-plus",
+                "REVIEWER_MODEL": "test-reviewer",
+            }),
+            TestClient(web.app) as c,
+            patch("lab.vacancy_links.public_page", new_callable=AsyncMock, return_value=body) as fetch,
+            patch("lab.vacancy_flow.chat", return_value=mock_llm) as chat,
+        ):
+            c.post("/vacancies/profile", data={"facts": "Пишу на Python"})
+            response = c.post("/vacancies/analyze", data=data, follow_redirects=False)
+            self.assertEqual(response.status_code, 303, response.text)
+            location = urlsplit(response.headers["location"])
+            key = location.path.split("/")[-1]
+            self.assertIn("private-link-parameter", location.fragment)
+            self.assertIn("Проверка вакансии", c.get(location.path).text)
+            events_url = f"/api/runs/{key}/events"
+            log = c.get(events_url).text
+            events = [json.loads(line[6:]) for line in log.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events[-1]["state"], "done")
+            self.assertIn("Описание извлечено из публичного потока Next.js", log)
+            self.assertIn("Ответ не прошёл проверку формата", log)
+            self.assertIn("Расход токенов", log)
+            self.assertIn('"входные_токены": 15', log)
+            self.assertEqual(mock_llm.with_structured_output.return_value.ainvoke.await_count, 4)
+            self.assertNotIn("Решение об уточняющем поиске", log)
+            self.assertIn("Получены кандидаты по хеш-векторам", log)
+            self.assertIn("test-reviewer", log)
+            self.assertIn("Достаточно письма", log)
+            self.assertNotIn("private-test-key", log)
+            self.assertNotIn("private-link-parameter", log)
+            self.assertNotIn("Пишу на Python", log)
+            self.assertIn("Открыть подробный журнал проверки", c.get(f"/vacancies/{key}").text)
+
+            chat.reset_mock()
+            fetch.side_effect = ValueError("Источник вернул HTTP 403")
+            response = c.post("/vacancies/analyze", data=data, follow_redirects=False)
+            failed_key = urlsplit(response.headers["location"]).path.split("/")[-1]
+            failed = c.get(f"/api/runs/{failed_key}/events").text
+            self.assertIn('"state": "failed"', failed)
+            self.assertIn("HTTP 403", failed)
+            chat.assert_not_called()

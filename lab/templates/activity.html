@@ -1,8 +1,17 @@
-{% extends "layout.html" %}{% block title %}Ход эксперимента · Agent Evals Lab{% endblock %}{% block content %}
+{% extends "layout.html" %}{% block title %}{{ 'Проверка вакансии' if vacancy else 'Ход эксперимента' }} · Agent Evals Lab{% endblock %}{% block content %}
+{% if vacancy %}
+<a href="/vacancies">← Агент-вакансии</a>
+<h1>Проверка вакансии<span>.</span></h1>
+{% else %}
 <a href="/">← Все эксперименты</a>
 <h1>Ход эксперимента<span>.</span></h1>
-<section id="live-run" data-run="{{ key }}">
+{% endif %}
+<section id="live-run" data-run="{{ key }}" {% if vacancy %}class="vacancy-timeline"{% endif %}>
 <div class="live-head"><i class="pulse" aria-hidden="true"></i><h2 id="current" role="status">Подключение к журналу…</h2></div>
+{% if vacancy %}
+<p id="token-total" hidden></p>
+<p>LangGraph управляет этапами. Строки LangChain показывают обращения к модели. Загрузка карточки, поиск в Qdrant, проверка ссылок на факты и сохранение выполняются кодом.</p>
+{% else %}
 <details><summary>Как читать этапы и технологии</summary>
 <ol>
 <li><b>FastAPI и SQLite</b> принимают бриф и сохраняют события. Окно получает их через SSE.</li>
@@ -12,7 +21,13 @@
 <li><b>A2A</b> передаёт ТЗ отдельному сметчику. Тот открывает MCP-сессию по stdio, получает ставку и при поиске вызывает Qdrant. В Live модель выбирает запросы через tool calling и предлагает часы. MCP-инструмент рассчитывает итог в рублях.</li>
 <li><b>Python Evals</b> сверяют строки и арифметику после каждого ответа A2A. При ошибке LangGraph запрашивает один пересчёт с указанием причины. При повторной ошибке отчёт отмечается как отклонённый. SQLite сохраняет результат. Отметки человека о полезности замечаний можно выгрузить из отчёта для следующего эксперимента.</li>
 </ol></details>
+{% endif %}
 <ol id="timeline" aria-label="События запуска"></ol>
+{% if vacancy %}
+<a id="report-link" href="/vacancies/{{ key }}" hidden>Открыть результат проверки →</a>
+<a id="retry-link" href="/vacancies#analyze" hidden>Вернуться к ссылке на вакансию →</a>
+{% else %}
 <a id="report-link" href="/runs/{{ key }}" hidden>Открыть ТЗ и смету →</a>
+{% endif %}
 </section>
 <script src="/static/activity.js" defer></script>{% endblock %}

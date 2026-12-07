@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from . import activity, semantic, storage, vacancies
+from . import activity, desktop_session, semantic, storage, vacancies
 from .compare import compare
 from .domain import BASE, CHANGE, RECOVERY, Mode, Policy, demo_keys
 from .finding_eval import LABELS, final_review_eval, finding_id
@@ -29,7 +29,7 @@ async def lifespan(app):
     vacancies.init()
     activity.init()
     for key, _, _ in activity.unfinished():
-        if storage.get(key):
+        if storage.get(key) or vacancies.report_exists(key):
             activity.emit(key, "SQLite", "Отчёт сохранён", "done")
         else:
             activity.emit(
@@ -40,6 +40,8 @@ async def lifespan(app):
 
 app = FastAPI(title="Agent Evals Lab", docs_url="/docs/swagger", lifespan=lifespan)
 app.include_router(vacancies.router)
+app.include_router(desktop_session.router)
+app.add_middleware(desktop_session.CancelDesktopRuns)
 templates = Jinja2Templates(directory="lab/templates")
 app.mount("/static", StaticFiles(directory="lab/static"), name="static")
 
@@ -110,7 +112,7 @@ def home(request: Request, previous: str | None = None):
         name="index.html",
         context={
             "recent": storage.recent(),
-            "pending": activity.unfinished(include_errors=True),
+            "pending": activity.unfinished(include_errors=True, kind="estimate"),
             "live": ready(),
             "base": BASE,
             "changed": CHANGE,
@@ -176,6 +178,11 @@ async def execute(data, parent, key):
 async def tracked_run(data, parent, key):
     try:
         return await execute(data, parent, key)
+    except asyncio.CancelledError:
+        activity.emit(
+            key, "Десктоп", "Запуск остановлен при закрытии окна", "cancelled"
+        )
+        raise
     except Exception:
         activity.emit(
             key,

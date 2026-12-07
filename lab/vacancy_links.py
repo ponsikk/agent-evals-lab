@@ -6,9 +6,12 @@ import json
 import re
 import socket
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from time import perf_counter
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
+
+from . import vacancy_activity as trace
 
 
 class PostingHTML(HTMLParser):
@@ -19,9 +22,13 @@ class PostingHTML(HTMLParser):
         self.in_schema = False
         self.message_depth = 0
         self.telegram = []
+        self.anchor = None
+        self.links = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "a" and attrs.get("href"):
+            self.anchor = (attrs["href"], [attrs.get("aria-label") or ""])
         if tag == "script" and attrs.get("type", "").lower() == "application/ld+json":
             self.in_schema = True
             self.schemas.append("")
@@ -36,6 +43,9 @@ class PostingHTML(HTMLParser):
                 self.telegram.append("\n")
 
     def handle_endtag(self, tag):
+        if tag == "a" and self.anchor:
+            self.links.append(self.anchor)
+            self.anchor = None
         if tag == "div" and self.message_depth:
             self.message_depth -= 1
         if tag == "script":
@@ -44,6 +54,8 @@ class PostingHTML(HTMLParser):
             self.parts.append("\n")
 
     def handle_data(self, data):
+        if self.anchor:
+            self.anchor[1].append(data)
         if self.in_schema:
             self.schemas[-1] += data
         else:
@@ -147,12 +159,14 @@ def parse_posting(body, rvc_id=""):
     if rvc_id and (not jobs or len(jobs) == 1 and not jobs[0].get("description")):
         posting = parse_rvc_stream(body, rvc_id)
         if posting:
+            trace.emit("Парсер RVC", "Описание извлечено из публичного потока Next.js")
             return posting
     if len(jobs) != 1:
         raise ValueError(
             "Ожидается страница одной вакансии с опубликованным описанием. Можно указать прямую ссылку работодателя."
         )
     job = jobs[0]
+    trace.emit("Парсер вакансии", "Использовано описание JobPosting (JSON-LD)")
     return job.get("title") or "", strip_html(job.get("description") or "")
 
 
@@ -184,6 +198,7 @@ async def public_page(client, raw):
             extensions={"sni_hostname": host},
         ) as res:
             if res.is_redirect and res.headers.get("location"):
+                trace.emit("HTTP", "Источник перенаправил запрос", домен=host, HTTP=res.status_code)
                 raw = urljoin(str(url), res.headers["location"])
                 continue
             if res.status_code != 200:
@@ -201,7 +216,54 @@ async def public_page(client, raw):
     raise ValueError("У ссылки слишком много перенаправлений.")
 
 
-async def read_vacancy_link(raw):
+def application_action(body, source):
+    html = PostingHTML()
+    html.feed(body)
+    targets = set()
+    for href, labels in html.links:
+        label = " ".join(" ".join(labels).lower().split())
+        if label not in {
+            "apply",
+            "apply now",
+            "apply for this job",
+            "откликнуться",
+            "подать заявку",
+        }:
+            continue
+        try:
+            url = urlsplit(urljoin(source, href))
+            if (
+                url.scheme == "https"
+                and url.hostname
+                and not url.username
+                and url.port in (None, 443)
+            ):
+                targets.add(url.geturl())
+        except ValueError:
+            continue
+    if len(targets) == 1:
+        target = targets.pop()
+        host = urlsplit(target).hostname
+        kind = (
+            "telegram"
+            if host in {"t.me", "telegram.me"}
+            else "rvc"
+            if host == "app.rvc.global"
+            else "web"
+        )
+        return {"kind": kind, "url": target}
+    host = urlsplit(source).hostname
+    kind = (
+        "telegram"
+        if host in {"t.me", "telegram.me"}
+        else "rvc"
+        if host == "app.rvc.global"
+        else "manual"
+    )
+    return {"kind": kind, "url": source}
+
+
+async def read_vacancy_link(raw, *, include_action=False):
     try:
         url = urlsplit(raw)
         if (
@@ -215,7 +277,21 @@ async def read_vacancy_link(raw):
         host = url.hostname
         kind = "web"
         target = raw
-        if host in ("t.me", "telegram.me"):
+        rvc_id = ""
+        if host == "app.rvc.global":
+            rvc_card = re.fullmatch(r"/vacancy/view/([a-zA-Z0-9_-]+)/?", url.path)
+            if rvc_card:
+                rvc_id = rvc_card[1]
+            elif url.path == "/jobs" or url.path.startswith("/jobs/"):
+                selected = parse_qs(url.query, keep_blank_values=True).get("job", [])
+                if len(selected) != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", selected[0]):
+                    raise ValueError(
+                        "В ссылке RVC не выбрана одна вакансия. Откройте карточку и скопируйте её ссылку."
+                    )
+                rvc_id = selected[0]
+                target = f"https://app.rvc.global/vacancy/view/{rvc_id}"
+                trace.emit("RVC", "Из ссылки каталога получен прямой адрес карточки")
+        elif host in ("t.me", "telegram.me"):
             match = re.fullmatch(
                 r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{2,})/(\d+)/?", url.path
             )
@@ -231,6 +307,11 @@ async def read_vacancy_link(raw):
                 raise ValueError("Нужна ссылка на карточку вакансии hh.ru.")
             kind = "hh"
             target = f"https://api.hh.ru/vacancies/{match[1]}"
+        started = perf_counter()
+        trace.emit(
+            "HTTP", "Запрашиваем публичные данные карточки",
+            домен=urlsplit(target).hostname, таймаут_с=25,
+        )
         async with (
             asyncio.timeout(25),
             httpx.AsyncClient(
@@ -242,6 +323,10 @@ async def read_vacancy_link(raw):
             ) as client,
         ):
             body = await public_page(client, target)
+        trace.emit(
+            "HTTP", "Страница получена, разбираем описание",
+            символов=len(body), длительность_мс=trace.duration(started),
+        )
         if kind == "telegram":
             page = PostingHTML()
             page.feed(body)
@@ -254,14 +339,18 @@ async def read_vacancy_link(raw):
                 strip_html(card.get("description") or ""),
             )
         else:
-            rvc_card = re.fullmatch(r"/vacancy/view/([a-zA-Z0-9_-]+)/?", url.path)
-            rvc_id = rvc_card[1] if host == "app.rvc.global" and rvc_card else ""
             title, text = parse_posting(body, rvc_id)
         if not text.strip():
             raise ValueError("Источник не вернул публичное описание вакансии.")
         if len(text) > 35000:
             raise ValueError(
                 "Описание превышает поддерживаемый размер 35 000 символов."
+            )
+        if include_action:
+            return (
+                title[:200],
+                text,
+                application_action(body if kind == "web" else "", target if rvc_id else raw),
             )
         return title[:200], text
     except (

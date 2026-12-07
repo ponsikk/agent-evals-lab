@@ -1,7 +1,8 @@
 {% extends "layout.html" %}{% block content %}
 <h1>Агент-вакансии</h1>
 <section id="analyze"><form method="post" action="/vacancies/analyze" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Готовим отклик…'">
-<input type="hidden" name="mode" value="live"><input type="hidden" name="source" value="link">
+<input type="hidden" name="mode" value="live"><input type="hidden" name="source" value="link"><input type="hidden" name="watch" value="true">
+{% if profile_facts %}<p>Для проверки используем <a href="#resume-profile" onclick="document.getElementById('resume-profile').open=true">сохранённые факты опыта</a>.</p>{% endif %}
 <label for="vacancy-link">Ссылка на вакансию</label><input autofocus id="vacancy-link" type="url" name="ref" required maxlength="2000" placeholder="https://…" value="{{ ref|default('') }}">
 <button {% if not live %}disabled{% endif %}>Подготовить отклик</button></form>
 {% if link_error %}<p role="alert">{{ link_error }}</p>{% endif %}{% if not live %}<p>Для запуска укажите модели и ключ в настройках стенда.</p>{% endif %}</section>
@@ -11,11 +12,12 @@
 <label for="query">Специальность</label><input id="query" name="query" required minlength="2" maxlength="500" value="{{ query|default('Python backend engineer') }}">
 <label for="country">Страна вакансии, например DE. Пусто — Worldwide Remote</label><input id="country" name="country" maxlength="2" value="{{ country|default('') }}">
 <button>Найти вакансии</button></form>{% if note %}<p>{{ note }}</p>{% endif %}
-{% for card in cards %}<p><b>{{ card.title }}</b> · {{ card.company }}<br><a href="{{ card.url }}" target="_blank" rel="noreferrer">Карточка RVC ↗</a> · <form method="post" action="/vacancies/analyze"><input type="hidden" name="mode" value="live"><input type="hidden" name="source" value="link"><input type="hidden" name="ref" value="{{ card.url }}"><button {% if not live %}disabled{% endif %}>Подготовить отклик</button></form></p>{% endfor %}
+{% for card in cards %}<p><b>{{ card.title }}</b> · {{ card.company }}<br><a href="{{ card.url }}" target="_blank" rel="noreferrer">Карточка RVC ↗</a> · <form method="post" action="/vacancies/analyze"><input type="hidden" name="mode" value="live"><input type="hidden" name="source" value="link"><input type="hidden" name="watch" value="true"><input type="hidden" name="ref" value="{{ card.url }}"><button {% if not live %}disabled{% endif %}>Подготовить отклик</button></form></p>{% endfor %}
 </section></details>
-<details {% if edit_profile %}open{% endif %}><summary>Эталонное резюме · факты опыта</summary><form method="post" action="/vacancies/profile">
+<details id="resume-profile" {% if edit_profile %}open{% endif %}><summary>Эталонное резюме · факты опыта</summary><p>Скопируйте факты из оригинала по одному на строку. Сохраняйте в строке роль, период и контекст, если они важны для оценки. В Live факты и описание вакансии передаются настроенным моделям.</p><form method="post" action="/vacancies/profile">
 <label>Сохранённые факты для следующих откликов<textarea required name="facts" rows="8" maxlength="16000">{{ profile_facts }}</textarea></label>
-<button>Сохранить эталон на этом компьютере</button></form></details>
+<button>Сохранить эталон на этом компьютере</button></form>
+<form method="post" action="/vacancies/template" enctype="multipart/form-data"><label>Шаблон Word для экспорта<input name="document" type="file" accept=".docx" required></label><button>Сохранить шаблон</button><p>Шаблон используется при скачивании адаптированной копии.</p></form></details>
 <details><summary>Ручной ввод и тестовый стенд</summary><section><h2>Разобрать вакансию</h2>
 <p>Вставьте полное описание, доступное вам, и факты из резюме без контактов. В Live эти тексты получат автор и ревьюер через настроенный API моделей.</p>
 <form method="post" action="/vacancies/analyze"><input type="hidden" name="mode" value="live">
@@ -29,5 +31,8 @@
 <section><h2>Учебная вакансия</h2><p>{{ demo_job }}</p><form method="post" action="/vacancies/analyze"><input type="hidden" name="mode" value="demo"><button>Проверить на демо-резюме без вызовов LLM</button></form></section>
 <section><h2>Eval соответствия вакансии</h2><p>Пять размеченных требований и учебный профиль. Сравните статус и ID фактов с эталоном.</p><form method="post" action="/vacancies/analyze"><input type="hidden" name="benchmark" value="true"><button name="mode" value="demo">Показать пример без LLM</button> <button name="mode" value="live" {% if not live %}disabled{% endif %}>Проверить модель · платные вызовы</button></form></section>
 </details>
+{% if pending %}<section><h2>Текущие и прерванные проверки</h2>
+{% for id,title,state in pending %}<a class="entry" href="/vacancies/activity/{{ id }}">{{ title }} · {{ {'running':'выполняется','failed':'ошибка','cancelled':'остановлена'}[state] }}</a>{% endfor %}
+</section>{% endif %}
 {% if recent %}<section><h2>Последние разборы</h2>{% for id,title in recent %}<a class="entry" href="/vacancies/{{ id }}">{{ title }}</a>{% endfor %}</section>{% endif %}
 {% endblock %}

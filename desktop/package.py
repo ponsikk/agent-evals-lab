@@ -41,6 +41,7 @@ files = [
         ".env.example",
         "README.md",
         "VACANCIES.md",
+        "PROJECT_CONTEXT.md",
     )
 ]
 for folder in ("lab", "tests"):

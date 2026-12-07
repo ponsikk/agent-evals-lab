@@ -19,6 +19,9 @@ def init():
             CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, job TEXT NOT NULL, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS events_job_seq ON events(job,seq);
         """)
+        db.execute("BEGIN IMMEDIATE")
+        if not any(column[1] == "kind" for column in db.execute("PRAGMA table_info(jobs)")):
+            db.execute("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'estimate'")
 
 
 def record(db, key, actor, message, state, details=None):
@@ -36,14 +39,17 @@ def record(db, key, actor, message, state, details=None):
     )
 
 
-def begin(key, brief):
+def begin(key, brief, *, kind="estimate", message="Бриф принят · создан журнал запуска"):
     with closing(connect()) as db, db:
-        db.execute("INSERT INTO jobs VALUES (?,?,'running')", (key, brief[:90]))
+        db.execute(
+            "INSERT INTO jobs(id,title,status,kind) VALUES (?,?,'running',?)",
+            (key, brief[:90], kind),
+        )
         record(
             db,
             key,
             "FastAPI · SQLite",
-            "Бриф принят · создан журнал запуска",
+            message,
             "running",
         )
 
@@ -60,9 +66,11 @@ def emit(key, actor, message, state="running", *, details=None):
                 db.execute("UPDATE jobs SET status=? WHERE id=?", (state, key))
 
 
-def status(key):
+def status(key, *, kind=None):
     with closing(connect()) as db:
-        row = db.execute("SELECT status FROM jobs WHERE id=?", (key,)).fetchone()
+        row = db.execute(
+            "SELECT status FROM jobs WHERE id=? AND kind=COALESCE(?,kind)", (key, kind)
+        ).fetchone()
         return row[0] if row else None
 
 
@@ -74,8 +82,14 @@ def events_after(key, cursor):
         ).fetchall()
 
 
-def unfinished(include_errors=False):
-    where = "status IN ('running','failed')" if include_errors else "status='running'"
+def unfinished(include_errors=False, *, kind=None):
+    where = "status='running'"
+    if include_errors:
+        where = (
+            "status IN ('running','failed','cancelled')" if kind == "vacancy"
+            else "status IN ('running','failed')"
+        )
     with closing(connect()) as db:
-        sql = f"SELECT id,title,status FROM jobs WHERE {where} ORDER BY rowid DESC"
-        return db.execute(sql + (" LIMIT 12" if include_errors else "")).fetchall()
+        sql = f"""SELECT id,title,status FROM jobs WHERE {where} AND kind=COALESCE(?,kind)
+                  ORDER BY rowid DESC"""
+        return db.execute(sql + (" LIMIT 12" if include_errors else ""), (kind,)).fetchall()

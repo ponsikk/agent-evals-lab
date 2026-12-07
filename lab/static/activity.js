@@ -2,7 +2,15 @@ const panel = document.getElementById('live-run');
 const current = document.getElementById('current');
 const timeline = document.getElementById('timeline');
 const source = new EventSource('/api/runs/' + panel.dataset.run + '/events');
-const clock = new Intl.DateTimeFormat('ru-RU', {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+const retry = document.getElementById('retry-link');
+const retryRef = new URLSearchParams(window.location.hash.slice(1)).get('ref');
+if (retry && retryRef) {
+  retry.href = '/vacancies?' + new URLSearchParams({ref: retryRef}) + '#analyze';
+}
+const clock = new Intl.DateTimeFormat('ru-RU', {hour:'2-digit', minute:'2-digit', second:'2-digit', fractionalSecondDigits:3});
+const tokenTotal = document.getElementById('token-total');
+let inputTokens = 0;
+let outputTokens = 0;
 let last = 0;
 source.onmessage = (event) => {
   const seq = Number(event.lastEventId);
@@ -20,7 +28,7 @@ source.onmessage = (event) => {
   if (item.details !== undefined) {
     const box = document.createElement('details');
     const summary = document.createElement('summary');
-    summary.textContent = 'Результат вызова';
+    summary.textContent = tokenTotal ? 'Подробности' : 'Результат вызова';
     const pre = document.createElement('pre');
     pre.style.whiteSpace = 'pre-wrap';
     pre.style.overflowWrap = 'anywhere';
@@ -30,12 +38,21 @@ source.onmessage = (event) => {
   }
   li.append(time, actor, detail);
   timeline.append(li);
+  if (tokenTotal && item.message === 'Расход токенов') {
+    inputTokens += item.details.входные_токены ?? 0;
+    outputTokens += item.details.выходные_токены ?? 0;
+    tokenTotal.textContent = `Токены по данным моделей · вход ${inputTokens} · выход ${outputTokens}`;
+    tokenTotal.hidden = false;
+  }
   current.textContent = item.message;
   if (item.state !== 'running') {
     source.close();
     panel.classList.add('finished');
     if (item.state === 'done') document.getElementById('report-link').hidden = false;
-    else current.classList.add('error');
+    else {
+      current.classList.add('error');
+      if (retry) retry.hidden = false;
+    }
   }
 };
 source.onerror = () => {current.textContent = 'Восстанавливаем соединение с журналом…';};
