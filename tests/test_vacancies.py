@@ -8,7 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from lab import web
-from lab.vacancy_flow import Audit, Criteria, Draft, Match
+from lab.vacancy_flow import Audit, Criteria, Draft, Match, SearchDecision
 from lab.vacancy_graph import entities, evidence_paths
 from lab.vacancy_sources import rvc_link, telegram_message
 
@@ -28,6 +28,17 @@ class JobEvidence(unittest.TestCase):
         self.assertIn("F2", paths[0]["fused"])
         self.assertEqual(paths[1]["graph"], {})
         self.assertEqual(paths[2]["graph"], {"F3": ["Kubernetes"]})
+
+    def test_eval_rejects_overclaim_and_wrong_evidence(self):
+        from lab.vacancy_evals import grade
+
+        result = grade(
+            [
+                {"index": 3, "status": "matched", "facts": ["F2"]},
+                {"index": 1, "status": "matched", "facts": ["F3"]},
+            ]
+        )
+        self.assertEqual(result["passed"], 0)
 
     def test_sources(self):
         self.assertEqual(
@@ -70,6 +81,11 @@ class JobEvidence(unittest.TestCase):
                 "/vacancies/analyze", data={"mode": "demo"}, follow_redirects=False
             )
             self.assertEqual(response.status_code, 303, response.text)
+            bench = c.post(
+                "/vacancies/analyze", data={"mode": "demo", "benchmark": "true"}
+            )
+            self.assertIn("5 / 5", bench.text)
+            self.assertIn("Уточняющий поиск", bench.text)
             path = response.headers["location"]
             result = c.get(path)
             self.assertIn("Требование → PostgreSQL → F3", result.text)
@@ -82,6 +98,8 @@ class JobEvidence(unittest.TestCase):
             async def judge(role, schema, instruction, data):
                 if schema is Criteria:
                     return Criteria(quotes=["Нужен GraphRAG"], language="ru")
+                if schema is SearchDecision:
+                    return SearchDecision(index=0, query="", reason="Достаточно данных")
                 if schema is Draft:
                     return Draft(
                         matches=[

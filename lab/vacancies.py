@@ -10,8 +10,9 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from . import storage
+from . import storage, vacancy_evals
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, workflow
+from .vacancy_links import read_vacancy_link
 from .vacancy_sources import rvc_link, rvc_search, telegram_message
 
 router = APIRouter(prefix="/vacancies")
@@ -99,14 +100,23 @@ async def search(
 async def analyze(
     request: Request,
     mode: Annotated[Literal["demo", "live"], Form()],
+    benchmark: Annotated[bool, Form()] = False,
     text: Annotated[str, Form(max_length=35000)] = "",
     facts: Annotated[str, Form(max_length=16000)] = "",
     title: Annotated[str, Form(max_length=200)] = "",
     ref: Annotated[str, Form(max_length=2000)] = "",
-    source: Annotated[Literal["manual", "telegram", "rvc"], Form()] = "manual",
+    source: Annotated[Literal["manual", "telegram", "rvc", "link"], Form()] = "manual",
     language: Annotated[Literal["auto", "ru", "en"], Form()] = "auto",
 ):
-    if mode == "demo":
+    if (
+        benchmark
+        and mode == "live"
+        and not all(
+            os.getenv(k) for k in ("MODEL_API_KEY", "WRITER_MODEL", "REVIEWER_MODEL")
+        )
+    ):
+        raise HTTPException(409, "Настройте модели автора и ревьюера.")
+    if mode == "demo" or benchmark:
         text, facts, title, source, ref, language = (
             DEMO_JOB,
             DEMO_FACTS,
@@ -120,6 +130,24 @@ async def analyze(
             os.getenv(k) for k in ("MODEL_API_KEY", "WRITER_MODEL", "REVIEWER_MODEL")
         ):
             raise HTTPException(409, "Настройте модели автора и ревьюера.")
+        if source == "link":
+            with closing(storage.connect()) as db:
+                row = db.execute(
+                    "SELECT facts FROM vacancy_profile WHERE id=1"
+                ).fetchone()
+            if not row:
+                return home(
+                    request,
+                    link_error="Сохраните резюме один раз в разделе профиля ниже.",
+                    ref=ref,
+                    edit_profile=True,
+                )
+            facts = row[0]
+            try:
+                title, text = await read_vacancy_link(ref.strip())
+            except ValueError as exc:
+                return home(request, link_error=str(exc), ref=ref)
+            language = "auto"
         if source == "telegram":
             try:
                 text = telegram_message(text)
@@ -132,7 +160,9 @@ async def analyze(
     lines = fact_lines(facts)
     try:
         state = await workflow.ainvoke(
-            {
+            vacancy_evals.benchmark_input(mode)
+            if benchmark
+            else {
                 "text": text.strip(),
                 "facts": {f"F{i}": v for i, v in enumerate(lines, 1)},
                 "mode": mode,
@@ -143,6 +173,12 @@ async def analyze(
         logging.getLogger(__name__).warning(
             "Vacancy validation failed: %s", type(exc).__name__
         )
+        if source == "link":
+            return home(
+                request,
+                ref=ref,
+                link_error="Модель не смогла подтвердить требования цитатами или определить язык. Повторите запуск.",
+            )
         raise HTTPException(
             422,
             "Проверьте язык отклика и текст требований: результат анализа не прошёл проверку.",
@@ -151,12 +187,21 @@ async def analyze(
         logging.getLogger(__name__).warning(
             "Vacancy analysis failed: %s", type(exc).__name__
         )
+        if source == "link":
+            return home(
+                request,
+                ref=ref,
+                link_error="Анализ прервался. Проверьте подключение к моделям и Qdrant и повторите запуск.",
+            )
         raise HTTPException(
             502, "Не удалось завершить анализ. Проверьте доступность моделей и Qdrant."
         ) from exc
     key = str(uuid4())
     report = {
         **state,
+        "eval_result": vacancy_evals.grade(state["draft"]["matches"])
+        if benchmark
+        else None,
         "id": key,
         "source": source,
         "ref": ref,
