@@ -65,7 +65,64 @@ def strip_html(value):
     return plain(html.parts)
 
 
-def parse_posting(body):
+def parse_rvc_stream(body, vacancy_id):
+    """Read the public RVC vacancy record and its React text references."""
+    chunks = []
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"<script[^>]*>\s*self\.__next_f\.push\(", body):
+        try:
+            chunk, _ = decoder.raw_decode(body, match.end())
+        except ValueError:
+            continue
+        if (
+            isinstance(chunk, list)
+            and len(chunk) == 2
+            and chunk[0] == 1
+            and isinstance(chunk[1], str)
+        ):
+            chunks.append(chunk[1])
+
+    stream = "".join(chunks).encode("utf-8")
+    frames = {}
+    vacancy = None
+    cursor = 0
+    while cursor < len(stream):
+        header = re.match(rb"([0-9a-f]+):", stream[cursor : cursor + 32])
+        if not header:
+            break
+        cursor += header.end()
+        text = re.match(rb"T([0-9a-f]+),", stream[cursor : cursor + 32])
+        if text:
+            start = cursor + text.end()
+            cursor = start + int(text[1], 16)
+            frames[header[1].decode()] = stream[start:cursor].decode(
+                "utf-8", errors="replace"
+            )
+            continue
+
+        end = stream.find(b"\n", cursor)
+        if end < 0:
+            end = len(stream)
+        row = stream[cursor:end].decode("utf-8", errors="replace")
+        cursor = end + 1
+        for match in re.finditer(r'"vacancy"\s*:\s*(?=\{)', row):
+            try:
+                candidate, _ = decoder.raw_decode(row, match.end())
+            except ValueError:
+                continue
+            if candidate.get("maskedId") == vacancy_id:
+                vacancy = candidate
+
+    if vacancy:
+        description = vacancy.get("sourceDescription")
+        if isinstance(description, str) and description.startswith("$"):
+            description = frames.get(description[1:])
+        if isinstance(description, str) and description.strip():
+            return vacancy.get("position") or "", strip_html(description)
+    return None
+
+
+def parse_posting(body, rvc_id=""):
     html = PostingHTML()
     html.feed(body)
     html.close()
@@ -87,6 +144,10 @@ def parse_posting(body):
                 if isinstance(types, list) and "JobPosting" in types:
                     jobs.append(node)
                 pending.extend(v for v in node.values() if isinstance(v, (list, dict)))
+    if rvc_id and (not jobs or len(jobs) == 1 and not jobs[0].get("description")):
+        posting = parse_rvc_stream(body, rvc_id)
+        if posting:
+            return posting
     if len(jobs) != 1:
         raise ValueError(
             "Ожидается страница одной вакансии с опубликованным описанием. Можно указать прямую ссылку работодателя."
@@ -193,7 +254,9 @@ async def read_vacancy_link(raw):
                 strip_html(card.get("description") or ""),
             )
         else:
-            title, text = parse_posting(body)
+            rvc_card = re.fullmatch(r"/vacancy/view/([a-zA-Z0-9_-]+)/?", url.path)
+            rvc_id = rvc_card[1] if host == "app.rvc.global" and rvc_card else ""
+            title, text = parse_posting(body, rvc_id)
         if not text.strip():
             raise ValueError("Источник не вернул публичное описание вакансии.")
         if len(text) > 35000:
