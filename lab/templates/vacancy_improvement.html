@@ -1,0 +1,23 @@
+{% extends "layout.html" %}
+{% block title %}Промпт для Codex · Agent Evals Lab{% endblock %}
+{% block content %}
+{% if saved %}
+<a href="/vacancies/{{ key }}">← Отчёт о вакансии</a>
+{% else %}
+<a href="/vacancies/activity/{{ key }}">← Журнал проверки</a>
+{% endif %}
+<h1>Промпт для Codex</h1>
+<form method="post" action="/vacancies/{{ key }}/improvement" class="codex-task">
+<label for="codex-prompt">Готовое задание для чата Codex</label>
+<textarea id="codex-prompt" class="codex-prompt" rows="15" readonly spellcheck="false">{{ prompt }}</textarea>
+<div class="actions">
+<button type="button" id="copy-codex-prompt">Скопировать промпт</button>
+<button type="submit" name="action" value="download">Скачать Markdown</button>
+<span id="codex-copy-status" role="status"></span>
+</div>
+<label for="codex-observation">Наблюдение для Codex</label>
+<textarea id="codex-observation" name="feedback" maxlength="2000" rows="3">{{ feedback }}</textarea>
+<button type="submit" name="action" value="preview">Обновить промпт с наблюдением</button>
+</form>
+<script src="/static/codex_prompt.js" defer></script>
+{% endblock %}

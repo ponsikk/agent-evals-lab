@@ -6,17 +6,10 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
 from .vacancy_facts import Experience, load
-from .vacancy_graph import evidence_paths
-from .vacancy_retrieval import retrieve
+from .vacancy_retrieval import MCP_QUERY_LIMIT, EvidencePath, rank_evidence
 
 server = FastMCP("vacancy-evidence")
 Query = Annotated[str, Field(min_length=1, max_length=2000)]
-
-
-class EvidencePath(BaseModel):
-    vector: list[str]
-    graph: dict[str, list[str]]
-    fused: list[str]
 
 
 class SearchResult(BaseModel):
@@ -37,20 +30,17 @@ class FactResult(BaseModel):
 @server.tool()
 def search_facts(
     snapshot_id: str,
-    queries: Annotated[list[Query], Field(min_length=1, max_length=20)],
+    queries: Annotated[list[Query], Field(min_length=1, max_length=MCP_QUERY_LIMIT)],
     experience: Experience | None = None,
 ) -> SearchResult:
     """Rank facts in a specific profile version. Optionally select an explicit experience type."""
     snapshot = load(snapshot_id)
     texts = {key: fact["text"] for key, fact in snapshot.items()}
     contexts = {key: fact["experience"] for key, fact in snapshot.items()}
-    vectors = retrieve(
-        texts, queries, snapshot=snapshot_id, experience_by_fact=contexts, experience=experience
+    paths = rank_evidence(
+        texts, queries, snapshot=snapshot_id, experience_by_fact=contexts, experience=experience,
     )
-    scoped = texts if experience is None else {
-        key: text for key, text in texts.items() if contexts[key] == experience
-    }
-    return SearchResult.model_validate({"paths": evidence_paths(scoped, queries, vectors)})
+    return SearchResult(paths=paths)
 
 
 @server.tool()

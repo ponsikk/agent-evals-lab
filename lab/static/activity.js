@@ -3,6 +3,7 @@ const current = document.getElementById('current');
 const timeline = document.getElementById('timeline');
 const source = new EventSource('/api/runs/' + panel.dataset.run + '/events');
 const retry = document.getElementById('retry-link');
+const codex = document.getElementById('codex-prompt-link');
 const retryRef = new URLSearchParams(window.location.hash.slice(1)).get('ref');
 if (retry && retryRef) {
   retry.href = '/vacancies?' + new URLSearchParams({ref: retryRef}) + '#analyze';
@@ -48,6 +49,7 @@ source.onmessage = (event) => {
   if (item.state !== 'running') {
     source.close();
     panel.classList.add('finished');
+    if (codex) codex.hidden = false;
     if (item.state === 'done') document.getElementById('report-link').hidden = false;
     else {
       current.classList.add('error');

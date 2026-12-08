@@ -12,3 +12,4 @@ nav{flex-wrap:wrap}#analyze input:not([type=hidden]),input[name=query],input[nam
 .codex-task { margin-bottom: 18px; }
 .codex-task button { width: auto; margin-top: 0; }
 .codex-task summary { cursor: pointer; }
+.codex-prompt { font-family: ui-monospace, Consolas, monospace; }

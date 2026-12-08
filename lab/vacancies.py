@@ -13,8 +13,9 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_facts
+from .observability import invoke_graph
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, invalid_evidence_matches, workflow
-from .vacancy_improvement import NO_FINDINGS, TITLE as IMPROVEMENT_TITLE, diagnose
+from .vacancy_improvement import NO_FINDINGS, TITLE as IMPROVEMENT_TITLE, build_prompt, diagnose
 from .vacancy_links import read_vacancy_link
 from .vacancy_sources import rvc_link, rvc_search, telegram_message
 from .vacancy_word import LIMIT, apply_edits, open_document
@@ -251,10 +252,12 @@ async def background_link(key, ref, lines):
 
 @router.get("/activity/{key}")
 def show_activity(request: Request, key: str):
-    if activity.status(key, kind="vacancy") is None:
+    status = activity.status(key, kind="vacancy")
+    if status is None:
         raise HTTPException(404)
     return templates.TemplateResponse(
-        request=request, name="activity.html", context={"key": key, "vacancy": True}
+        request=request, name="activity.html",
+        context={"key": key, "vacancy": True, "run_status": status},
     )
 
 
@@ -275,7 +278,7 @@ async def analyze_and_save(key, text, lines, mode, language, title, source, ref,
         vacancy_activity.emit(
             "SQLite", "Зафиксирована версия фактов", версия=inputs["fact_snapshot"]
         )
-    state = await workflow.ainvoke(inputs)
+    state = await invoke_graph(workflow, inputs, name="vacancy", run_id=key)
     report = {
         **state,
         "eval_result": vacancy_evals.grade(state["draft"]["matches"])
@@ -401,7 +404,8 @@ async def revise_report(key: str):
     )
     try:
         with vacancy_activity.observe(retry_key):
-            updated = await workflow.ainvoke(
+            updated = await invoke_graph(
+                workflow,
                 {
                     **original,
                     "resume_review": True,
@@ -409,7 +413,8 @@ async def revise_report(key: str):
                     "execution_steps": [],
                     "revision_stopped": False,
                     "revision_stop_reason": "",
-                }
+                },
+                name="vacancy-review", run_id=retry_key,
             )
             report = {**original, **updated, "id": retry_key, "previous_report": key}
             if original.get("eval_result"):
@@ -432,65 +437,49 @@ async def revise_report(key: str):
     return response
 
 
-@router.post("/{key}/improvement")
-def export_improvement(key: str, feedback: Annotated[str, Form(max_length=2000)] = ""):
-    report = get(key)
-    calls = []
-    input_tokens = output_tokens = 0
-    usage_available = False
-    for _, payload in activity.events_after(key, 0):
-        event = json.loads(payload)
-        details = event.get("details", {})
-        if event["message"] == "Запрашиваем модель":
-            calls.append(
-                f"- {event['actor']} / {details.get('схема', 'схема не сохранена')} / "
-                f"промпт {details.get('версия_промпта', 'не сохранён')}"
-            )
-        if event["message"] == "Расход токенов":
-            input_tokens += details.get("входные_токены") or 0
-            output_tokens += details.get("выходные_токены") or 0
-            usage_available = True
+def improvement_context(key, feedback):
+    try:
+        saved = get(key)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        status = activity.status(key, kind="vacancy")
+        if status is None:
+            raise
+        if status == "running":
+            raise HTTPException(409, "Промпт появится после завершения проверки.") from exc
+        saved = None
 
-    recommendations = [
-        line
-        for task in diagnose(report)
-        for line in (
-            f"### {task.title}", "", *[f"- {item}" for item in task.observations], "",
-            task.change, "", "#### Регрессионная проверка", "", task.regression, "",
-        )
-    ]
-    body = [
-        f"# Задача для Codex — {report['title']}",
-        f"Прогон: {key}. Снимок фактов: {report.get('fact_snapshot', 'не зафиксирован')}.",
-        "",
-        "## Наблюдение пользователя",
-        feedback.strip() or "Пользователь не добавил наблюдение.",
-        "",
-        f"## {IMPROVEMENT_TITLE}",
-        "",
-        *(recommendations or [NO_FINDINGS]),
-        "",
-        "## Замечания ревью",
-        *([f"- {issue}" for issue in report["issues"]] or ["Открытых замечаний нет."]),
-        "",
-        "## Оценки и ID доказательств",
-        *[
-            f"- Требование {match['index']}: {match['status']}, факты: "
-            + (", ".join(match["facts"]) or "отсутствуют")
-            for match in report["draft"]["matches"]
-        ],
-        "",
-        "## Прогон",
-        *(calls or ["Вызовы моделей не зафиксированы в журнале."]),
-        f"Токены по журналу: вход {input_tokens}, выход {output_tokens}."
-        if usage_available else "Данные о токенах отсутствуют.",
-        "",
-        "## Порядок доработки",
-        "Сначала зафиксируй ожидаемое поведение через OpenSpec и обезличенный регрессионный тест. "
-        "Затем сравни текущую и предлагаемую реализации на одинаковых входных данных.",
-    ]
+    events = []
+    cursor = 0
+    while batch := activity.events_after(key, cursor):
+        events.extend(json.loads(payload) for _, payload in batch)
+        cursor = batch[-1][0]
+    return {
+        "key": key, "saved": saved, "feedback": feedback,
+        "prompt": build_prompt(key, saved, events, feedback),
+    }
+
+
+@router.get("/{key}/improvement")
+def show_improvement(request: Request, key: str):
+    return templates.TemplateResponse(
+        request=request, name="vacancy_improvement.html", context=improvement_context(key, ""),
+    )
+
+
+@router.post("/{key}/improvement")
+def export_improvement(
+    request: Request,
+    key: str,
+    feedback: Annotated[str, Form(max_length=2000)] = "",
+    action: Annotated[Literal["preview", "download"], Form()] = "download",
+):
+    context = improvement_context(key, feedback)
+    if action == "preview":
+        return templates.TemplateResponse(request=request, name="vacancy_improvement.html", context=context)
     return PlainTextResponse(
-        "\n".join(body) + "\n",
+        context["prompt"],
         media_type="text/markdown",
         headers={"Content-Disposition": 'attachment; filename="codex-review.md"'},
     )

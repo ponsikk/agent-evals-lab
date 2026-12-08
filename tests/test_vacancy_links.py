@@ -12,6 +12,7 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage
 
 from lab import vacancy_facts, web
+from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
 from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
 from lab.vacancy_flow import Criteria, Requirement
 from lab.vacancy_review import Audit, ReviewIssue
@@ -173,6 +174,7 @@ class VacancyLinks(unittest.TestCase):
         responses = [
             OutputParserException("Ответ первого запроса не разобран"),
             Criteria(requirements=[Requirement(quote=quote, priority="required", category="hard_skill")], language="ru"),
+            RetrievalGrades(grades=[CriterionGrade(index=1, relevant_fact_ids=["F1"], sufficient=True)]),
             draft,
             Audit(
                 issues=[ReviewIssue(issue_type="editorial_note", index=1, comment="Python подтверждён")],
@@ -219,7 +221,7 @@ class VacancyLinks(unittest.TestCase):
             self.assertIn("Ответ не прошёл проверку формата", log)
             self.assertIn("Расход токенов", log)
             self.assertIn('"входные_токены": 15', log)
-            self.assertEqual(mock_llm.with_structured_output.return_value.ainvoke.await_count, 4)
+            self.assertEqual(mock_llm.with_structured_output.return_value.ainvoke.await_count, 5)
             self.assertNotIn("Решение об уточняющем поиске", log)
             self.assertIn("MCP · search_facts", log)
             self.assertIn("Qdrant и граф вернули кандидатов", log)
@@ -235,6 +237,9 @@ class VacancyLinks(unittest.TestCase):
                 report.index("<details"),
             )
             self.assertIn("Добавить наблюдение для Codex", report)
+            self.assertIn("Разбиение запросов", report)
+            self.assertIn("Оценка релевантности выдачи", report)
+            self.assertIn("Раунды поиска · 1", report)
             self.assertIn("Резюме менять не требуется", report)
             self.assertNotIn("Замечания к комплекту", report)
             task = c.post(
@@ -243,7 +248,7 @@ class VacancyLinks(unittest.TestCase):
             self.assertEqual(task.status_code, 200)
             self.assertIn("Проверить покрытие навыков", task.text)
             self.assertIn("Требование 1: matched, факты: F1", task.text)
-            self.assertIn("Токены по журналу: вход 60, выход 12", task.text)
+            self.assertIn("Токены по журналу: вход 75, выход 15", task.text)
             self.assertNotIn("Пишу на Python", task.text)
 
             chat.reset_mock()

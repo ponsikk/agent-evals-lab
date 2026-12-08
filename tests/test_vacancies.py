@@ -12,6 +12,7 @@ from zipfile import ZipFile
 from fastapi.testclient import TestClient
 
 from lab import storage, vacancy_facts, web
+from lab.vacancy_agentic_search import QueryRewrite, RetrievalGrades
 from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
 from lab.vacancy_flow import (
     Criteria, Draft, Match, Requirement, constrain_matches, preserve_explicit_skills,
@@ -306,6 +307,10 @@ class JobEvidence(unittest.TestCase):
                         requirements=[Requirement(quote="Нужен GraphRAG", priority="required", category="hard_skill")],
                         language="ru",
                     )
+                if schema is RetrievalGrades:
+                    return RetrievalGrades(grades=[])
+                if schema is QueryRewrite:
+                    return QueryRewrite(queries=[])
                 if schema is AtomicDraft:
                     return AtomicDraft(
                         matches=[

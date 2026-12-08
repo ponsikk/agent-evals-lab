@@ -10,6 +10,10 @@
 <div class="live-head"><i class="pulse" aria-hidden="true"></i><h2 id="current" role="status">Подключение к журналу…</h2></div>
 {% if vacancy %}
 <p id="token-total" hidden></p>
+<div class="actions">
+<a id="report-link" href="/vacancies/{{ key }}" {% if run_status != 'done' %}hidden{% endif %}>Открыть результат проверки →</a>
+<a id="codex-prompt-link" href="/vacancies/{{ key }}/improvement" {% if run_status == 'running' %}hidden{% endif %}>Открыть промпт для Codex →</a>
+</div>
 <p>LangGraph управляет этапами. Строки LangChain показывают обращения к модели. Загрузка карточки, поиск в Qdrant, проверка ссылок на факты и сохранение выполняются кодом.</p>
 {% else %}
 <details><summary>Как читать этапы и технологии</summary>
@@ -24,7 +28,6 @@
 {% endif %}
 <ol id="timeline" aria-label="События запуска"></ol>
 {% if vacancy %}
-<a id="report-link" href="/vacancies/{{ key }}" hidden>Открыть результат проверки →</a>
 <a id="retry-link" href="/vacancies#analyze" hidden>Вернуться к ссылке на вакансию →</a>
 {% else %}
 <a id="report-link" href="/runs/{{ key }}" hidden>Открыть ТЗ и смету →</a>

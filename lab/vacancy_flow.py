@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+from collections import defaultdict
 from functools import wraps
 from time import perf_counter
 from typing import Literal, TypedDict
@@ -16,14 +17,19 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import vacancy_activity as trace, vacancy_facts
 from .models import chat, model_actor
+from .observability import qdrant_span
+from .vacancy_agentic_search import (
+    MAX_SEARCH_ATTEMPTS, SEARCH_OUTPUT_LIMIT, QueryRewrite, RetrievalGrades, RetrievalQuery,
+    merge_paths, split_query,
+)
 from .vacancy_atoms import AtomicDraft, SubCheck, normalize_checks, planned_checks
-from .vacancy_graph import entities, evidence_paths
+from .vacancy_graph import entities
 from .vacancy_requirements import (
     API_DESIGN, API_DESIGN_ACTION, CONTEXT_CATEGORIES, Category, Priority, Requirement,
     classify_requirements, explicit_preferred_experience, explicit_required_clauses,
-    named_technologies, qualification_source,
+    named_technologies, normalize_requirement, qualification_source,
 )
-from .vacancy_retrieval import COLLECTION, retrieve
+from .vacancy_retrieval import EVIDENCE_LIMIT, EvidencePath, SearchSettings, rank_evidence
 from .vacancy_review import Audit, Status, review_findings
 from .vacancy_tools import call_search
 from .vacancy_word import proposal_source
@@ -35,6 +41,8 @@ MAX_REQUIREMENTS = 15
 MAX_CONTEXT_ITEMS = 5
 REVIEW_OUTPUT_LIMIT = 4096
 REVIEW_UNAVAILABLE = "Ревью не завершилось. Черновик сохранён."
+SEARCH_SCHEMAS = (RetrievalGrades, QueryRewrite)
+MODEL_ERRORS = (APIConnectionError, APIStatusError, ValidationError, OutputParserException)
 
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
@@ -88,6 +96,10 @@ class State(TypedDict, total=False):
     criterion_sub_checks: list[list[str]]
     vacancy_context: list[dict[str, str]]
     search_queries: list[str]
+    active_queries: list[dict]
+    search_attempts: int
+    retry_indices: list[int]
+    prior_relevant: list[list[str]]
     criteria_limit_reached: bool
     ranked: list[list[str]]
     retrieval: list[dict]
@@ -118,12 +130,7 @@ async def ask(role, schema, instruction, data):
     ]
     try:
         return await structured_reply(role, schema, messages)
-    except (
-        APIConnectionError,
-        APIStatusError,
-        ValidationError,
-        OutputParserException,
-    ) as exc:
+    except MODEL_ERRORS as exc:
         recoverable = (
             not isinstance(exc, APIStatusError)
             or exc.status_code >= 500
@@ -132,6 +139,7 @@ async def ask(role, schema, instruction, data):
         fallback = os.getenv("SECOND_REVIEWER_MODEL")
         if (
             role != "WRITER"
+            or schema in SEARCH_SCHEMAS
             or not recoverable
             or not fallback
             or fallback in (os.getenv("WRITER_MODEL"), os.getenv("REVIEWER_MODEL"))
@@ -163,7 +171,12 @@ async def structured_reply(role, schema, messages):
             ),
             *messages[1:],
         ]
-    client = chat(role, max_tokens=REVIEW_OUTPUT_LIMIT) if schema is Audit else chat(role)
+    output_limit = None
+    if schema is Audit:
+        output_limit = REVIEW_OUTPUT_LIMIT
+    elif schema in SEARCH_SCHEMAS:
+        output_limit = SEARCH_OUTPUT_LIMIT
+    client = chat(role, max_tokens=output_limit) if output_limit is not None else chat(role)
     model = client.with_structured_output(schema, method=method, include_raw=True)
     actor = model_actor(role)
     details = {
@@ -171,8 +184,8 @@ async def structured_reply(role, schema, messages):
         "формат": method,
         "версия_промпта": vacancy_facts.digest(messages[0][1])[:12],
     }
-    if schema is Audit:
-        details["лимит_выходных_токенов"] = REVIEW_OUTPUT_LIMIT
+    if output_limit is not None:
+        details["лимит_выходных_токенов"] = output_limit
     for attempt in (1, 2):
         started = perf_counter()
         finish = None
@@ -206,7 +219,7 @@ async def structured_reply(role, schema, messages):
                 **details, **trace.failure(exc), завершение=finish,
                 длительность_мс=trace.duration(started),
             )
-            if attempt == 2 or (schema is Audit and truncated):
+            if attempt == 2 or (output_limit is not None and truncated):
                 raise
             messages = [
                 *messages,
@@ -355,40 +368,171 @@ async def extract(s):
     }
 
 
-async def collect_evidence(facts, queries):
+async def decompose_query(s):
+    criteria = s["criteria"]
+    atoms = s.get("criterion_sub_checks", [[] for _ in criteria])
+    base_queries = s.get("search_queries", criteria)
+    plan = [
+        RetrievalQuery(index=index, query=query).model_dump()
+        for index, (criterion, base, parts) in enumerate(zip(criteria, base_queries, atoms, strict=True), 1)
+        for query in split_query(criterion, base, parts)
+    ]
+    trace.emit("Python", "Подготовлены запросы по требованиям", запросы=plan)
+    return {"active_queries": plan, "search_attempts": 0, "retry_indices": []}
+
+
+async def collect_evidence(facts, queries, *, settings=None):
+    settings = settings if settings is not None else SearchSettings()
     started = perf_counter()
     trace.emit(
         "Qdrant", "Ищем по снимку профиля",
-        коллекция=COLLECTION, запросов=len(queries), фактов=len(facts),
+        коллекция=settings.collection, режим=settings.mode, запросов=len(queries), фактов=len(facts),
     )
-    vector_lists = await asyncio.to_thread(retrieve, facts, queries)
+    with qdrant_span(mode=settings.mode, collection=settings.collection, query_count=len(queries), transport="direct"):
+        ranked = await asyncio.to_thread(rank_evidence, facts, queries, settings=settings)
+    paths = [path.model_dump() for path in ranked]
     trace.emit(
-        "Qdrant", "Получены кандидаты по хеш-векторам",
-        длительность_мс=trace.duration(started), факты_по_запросам=vector_lists,
-    )
-    paths = evidence_paths(facts, queries, vector_lists)
-    trace.emit(
-        "Python · граф технологий", "Объединены связи графа и выдача Qdrant",
-        результаты=[
-            {"запрос": query, "связи_графа": path["graph"], "итоговые_ID": path["fused"]}
-            for query, path in zip(queries, paths, strict=True)
-        ],
+        "Python", "Поиск фактов завершён",
+        режим=settings.mode, длительность_мс=trace.duration(started),
+        результаты=[{"запрос": query, **path} for query, path in zip(queries, paths, strict=True)],
     )
     return paths
 
 
 async def search(s):
-    queries = s.get("search_queries", s["criteria"])
-    if s.get("fact_snapshot"):
-        trace.emit("MCP · search_facts", "Запрашиваем кандидатов по снимку профиля", запросов=len(queries))
-        paths = await call_search(s["fact_snapshot"], queries)
-        trace.emit(
-            "MCP · search_facts", "Qdrant и граф вернули кандидатов",
-            результаты=[{"запрос": query, **path} for query, path in zip(queries, paths, strict=True)],
+    plan = [RetrievalQuery.model_validate(item) for item in s.get("active_queries", [])]
+    queries = list(dict.fromkeys(item.query for item in plan)) if plan else s.get("search_queries", s["criteria"])
+    attempts = s.get("search_attempts", 0)
+    if plan and attempts >= MAX_SEARCH_ATTEMPTS:
+        return {"active_queries": []}
+    settings = SearchSettings() if s.get("mode") == "demo" else SearchSettings.from_env()
+    try:
+        if s.get("fact_snapshot"):
+            trace.emit(
+                "MCP · search_facts", "Запрашиваем кандидатов по снимку профиля",
+                режим=settings.mode, коллекция=settings.collection, запросов=len(queries),
+                раунд=attempts + 1,
+            )
+            with qdrant_span(mode=settings.mode, collection=settings.collection, query_count=len(queries), transport="mcp"):
+                paths = await call_search(s["fact_snapshot"], queries)
+            trace.emit(
+                "MCP · search_facts", "Qdrant и граф вернули кандидатов",
+                режим=settings.mode, раунд=attempts + 1,
+                результаты=[{"запрос": query, **path} for query, path in zip(queries, paths, strict=True)],
+            )
+        else:
+            paths = await collect_evidence(s["facts"], queries, settings=settings)
+    except Exception as exc:
+        if not (plan and attempts):
+            raise
+        trace.emit("LangGraph", "Повторный поиск прервался, используем найденные факты", **trace.failure(exc))
+        return {"search_attempts": attempts + 1, "active_queries": [], "retry_indices": []}
+    if not plan:
+        return {"ranked": [p["fused"] for p in paths], "retrieval": paths}
+
+    paths_by_query = dict(zip(queries, map(EvidencePath.model_validate, paths), strict=True))
+    groups = defaultdict(list)
+    for item in plan:
+        groups[item.index].append(paths_by_query[item.query])
+
+    previous = s.get("retrieval")
+    ranked_paths = []
+    for index in range(1, len(s["criteria"]) + 1):
+        old_path = EvidencePath.model_validate(previous[index - 1]) if previous else None
+        current = groups[index]
+        result = merge_paths(current, old_path) if current else old_path
+        ranked_paths.append(result.model_dump())
+    return {
+        "ranked": [p["fused"] for p in ranked_paths],
+        "retrieval": ranked_paths,
+        "search_attempts": attempts + 1,
+        "prior_relevant": s.get("ranked", [[] for _ in s["criteria"]]),
+    }
+
+
+async def grade_retrieval(s):
+    indices = sorted({item["index"] for item in s["active_queries"]})
+    found = {
+        index: [key for key in s["ranked"][index - 1] if key in s["facts"]]
+        for index in indices
+    }
+    candidates = {key: s["facts"][key] for ids in found.values() for key in ids}
+    grades = {}
+    if candidates:
+        try:
+            review = await ask(
+                "REVIEWER", RetrievalGrades,
+                "Оцени релевантность каждого списка кандидатов требованию. Для index верни "
+                "relevant_fact_ids только из candidate_ids и sufficient, если этих фактов достаточно "
+                "для оценки всех частей требования. Частичный опыт может быть релевантным, "
+                "даже если для полного совпадения его мало. Грейдинг не утверждает факты и не выводит "
+                "итоговый статус требования. Укажи по одной оценке на переданный index.",
+                {
+                    "requirements": [
+                        {"index": index, "criterion": s["criteria"][index - 1], "candidate_ids": ids}
+                        for index, ids in found.items() if ids
+                    ],
+                    "facts": candidates,
+                },
+            )
+        except MODEL_ERRORS as exc:
+            trace.emit("LangGraph", "Оценка выдачи недоступна, используем найденных кандидатов", **trace.failure(exc))
+            return {"retry_indices": []}
+        grades = {grade.index: grade for grade in review.grades if grade.index in found}
+
+    ranked = [*s["ranked"]]
+    retrieval = [*s["retrieval"]]
+    retry = []
+    for index, ids in found.items():
+        grade = grades.get(index)
+        if grade is not None:
+            accepted = [key for key in ids if key in grade.relevant_fact_ids]
+            previous = s["prior_relevant"][index - 1]
+            ranked[index - 1] = list(dict.fromkeys([*accepted, *previous]))[:EVIDENCE_LIMIT]
+            retrieval[index - 1] = {**retrieval[index - 1], "fused": ranked[index - 1]}
+            if not grade.sufficient or not accepted:
+                retry.append(index)
+        elif not ids:
+            retry.append(index)
+    trace.emit(
+        "Python", "Проверена релевантность выдачи",
+        раунд=s["search_attempts"], недостаточно=retry, факты_по_требованиям=ranked,
+    )
+    return {"ranked": ranked, "retrieval": retrieval, "retry_indices": retry}
+
+
+async def rewrite_query(s):
+    requested = set(s["retry_indices"])
+    tried = defaultdict(list)
+    for item in s["active_queries"]:
+        tried[item["index"]].append(item["query"])
+    try:
+        result = await ask(
+            "WRITER", QueryRewrite,
+            "Переформулируй поисковый запрос для каждого переданного index. Используй "
+            "синонимы, альтернативные написания и английские термины для того же условия. "
+            "Сохрани ключевую технологию и смысл требования. Верни максимум один короткий "
+            "новый запрос на index. Пропусти index, если подходящего нового запроса нет.",
+            {
+                "requirements": [
+                    {"index": index, "criterion": s["criteria"][index - 1], "tried_queries": tried[index]}
+                    for index in sorted(requested)
+                ],
+            },
         )
-    else:
-        paths = await collect_evidence(s["facts"], queries)
-    return {"ranked": [p["fused"] for p in paths], "retrieval": paths}
+    except MODEL_ERRORS as exc:
+        trace.emit("LangGraph", "Уточнение запросов недоступно, переходим к черновику", **trace.failure(exc))
+        return {"active_queries": []}
+
+    plan = {}
+    for item in result.queries:
+        if item.index not in requested or item.index in plan:
+            continue
+        key = normalize_requirement(item.query)
+        if key and key not in {normalize_requirement(query) for query in tried[item.index]}:
+            plan[item.index] = item.model_dump()
+    trace.emit("Python", "Подготовлено уточнение поиска", запросы=list(plan.values()))
+    return {"active_queries": list(plan.values())}
 
 
 async def investigate(s):
@@ -641,7 +785,7 @@ async def audit(s):
                     "facts": evidence, "draft": review_draft, "language": s["language"],
                 },
             )
-        except (APIConnectionError, APIStatusError, ValidationError, OutputParserException) as exc:
+        except MODEL_ERRORS as exc:
             trace.emit("Ревьюер", REVIEW_UNAVAILABLE, **trace.failure(exc))
             issues.append(REVIEW_UNAVAILABLE)
             decision.update(
@@ -696,7 +840,7 @@ async def revise(s):
             },
         )
         draft = (atomic_results(s, updated) if atomic else constrain_matches(s, updated)).model_dump()
-    except (APIConnectionError, APIStatusError, ValidationError, OutputParserException):
+    except MODEL_ERRORS:
         trace.emit("LangGraph", "Доработка остановлена после ошибки автора")
         return {
             "revision_stopped": True,
@@ -726,12 +870,29 @@ def after_audit(s):
 def start_at(s):
     if s.get("resume_review"):
         return "audit"
-    return "search" if s.get("benchmark") else "extract"
+    if s.get("benchmark"):
+        return "search" if s["mode"] == "demo" else "decompose_query"
+    return "extract"
+
+
+def after_search(s):
+    if s["mode"] == "demo":
+        return "investigate"
+    return "grade_retrieval" if s.get("active_queries") else "draft"
+
+
+def after_grade(s):
+    if s["search_attempts"] < MAX_SEARCH_ATTEMPTS and s["retry_indices"]:
+        return "rewrite_query"
+    return "draft"
 
 
 NODE_TITLES = {
     "extract": "Извлечение требований",
+    "decompose_query": "Разбиение запросов",
     "search": "Поиск фактов",
+    "grade_retrieval": "Оценка релевантности выдачи",
+    "rewrite_query": "Уточнение запросов",
     "investigate": "Решение об уточняющем поиске",
     "draft": "Подготовка черновика",
     "audit": "Ревью",
@@ -767,17 +928,22 @@ def timed(node):
 
 
 g = StateGraph(State)
-for node in (extract, search, investigate, draft, audit, revise):
+for node in (extract, decompose_query, search, grade_retrieval, rewrite_query, investigate, draft, audit, revise):
     g.add_node(node.__name__, timed(node))
 g.add_conditional_edges(
     START,
     start_at,
-    ["search", "extract", "audit"],
+    ["search", "decompose_query", "extract", "audit"],
 )
-g.add_edge("extract", "search")
 g.add_conditional_edges(
-    "search", lambda s: "investigate" if s["mode"] == "demo" else "draft",
-    ["investigate", "draft"],
+    "extract", lambda s: "search" if s["mode"] == "demo" else "decompose_query",
+    ["search", "decompose_query"],
+)
+g.add_edge("decompose_query", "search")
+g.add_conditional_edges("search", after_search, ["investigate", "grade_retrieval", "draft"])
+g.add_conditional_edges("grade_retrieval", after_grade, ["rewrite_query", "draft"])
+g.add_conditional_edges(
+    "rewrite_query", lambda s: "search" if s["active_queries"] else "draft", ["search", "draft"],
 )
 g.add_conditional_edges(
     "investigate",

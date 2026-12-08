@@ -20,6 +20,12 @@
 uv run --locked --only-group desktop --only-group desktop-build python desktop/package.py
 ```
 
+## Поиск фактов вакансии
+
+`VACANCY_SEARCH_MODE=hash` в `.env` оставляет базовую выдачу для сравнения. В режиме `hybrid` FastEmbed строит мультиязычные dense-векторы MiniLM и sparse-векторы `Qdrant/bm25`. Qdrant возвращает до 15 кандидатов после RRF. Мультиязычный `BAAI/bge-reranker-v2-m3-int8` пересортировывает их и отдаёт до пяти фактов автору. Индекс разных режимов хранится в отдельных коллекциях. В Live LangGraph разбивает составные условия на поисковые запросы, проверяет релевантность выдачи и при нехватке фактов один раз повторяет поиск с уточнённой формулировкой.
+
+При первом гибридном поиске скачиваются веса. Чтобы подготовить кэш заранее после сборки web, выполните `docker compose run --rm --no-deps -T web python -m lab.vacancy_retrieval`. Кэш сохраняется в томе `vacancy-models`. После изменения `VACANCY_SEARCH_MODE` Compose применит настройку при следующем запуске десктопа.
+
 ## DeepEval для адаптации резюме
 
 Отдельный Docker-образ с DeepEval оценивает на синтетических данных верность фактам и пользу правок для вакансии. Судья использует `EVAL_JUDGE_MODEL` или текущий `REVIEWER_MODEL` через настроенный API. Проверка судьи сравнивает хороший ответ, выдуманный опыт и общую фразу. Live запускает LangGraph и проверяет реальные ответы на трёх синтетических вакансиях.
@@ -32,6 +38,27 @@ docker compose run --rm -T vacancy-evals python -m lab.vacancy_deepeval --case t
 ```
 
 Эти команды используют платные модели. Результат выводится в JSON с оценками, порогами, объяснениями и черновиком. Live также проверяет покрытие обязательных навыков. Кейс Tech Lead Node.js дополнительно проверяет контекст вакансии, дубли технологий и ссылки на факты для отдельных частей требования. Ошибка или непрошедшая метрика возвращает ненулевой код. В GitHub Actions такой прогон запускается вручную опцией `live_vacancy_evals` и сохраняет JSON как артефакт. Обычный набор тестов запускается отдельно.
+
+### Сравнение поиска
+
+```powershell
+docker compose build vacancy-evals
+docker compose run --rm --no-deps -T vacancy-evals python -m lab.vacancy_deepeval --compare-retrieval
+```
+
+Команда сравнивает `hash` и `hybrid + rerank` на одинаковых синтетических профилях и фиксированных запросах. Она оценивает порядок и полноту выдачи до генерации черновика. В таблице есть средние Contextual Precision и Recall, разница между режимами и ID фактов по каждому кейсу. Индексы создаются в отдельном Qdrant в памяти. Для оценок команда вызывает настроенного судью `EVAL_JUDGE_MODEL` или `REVIEWER_MODEL`. Тесты `tests/evals` подменяют его ответами из фикстур.
+
+## Локальные трейсы Langfuse
+
+В `.env` задайте отдельные случайные значения для `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT` и `LANGFUSE_ENCRYPTION_KEY`. Для каждого подойдёт результат `openssl rand -hex 32` из WSL. Запустите профиль с Langfuse, worker и локальными хранилищами.
+
+```powershell
+docker compose --profile observability up -d --wait langfuse-worker
+```
+
+Откройте [локальный Langfuse](http://localhost:3000), создайте проект и добавьте его `LANGFUSE_PUBLIC_KEY` и `LANGFUSE_SECRET_KEY` в `.env`. Установите `LANGFUSE_ENABLED=true` и перезапустите web или десктоп. Для сервиса Compose адрес API по умолчанию — `http://langfuse:3000`.
+
+Трейс содержит `run_id` из журнала стенда, узлы LangGraph, спаны `qdrant.search` и вызовы LangChain. Тексты входов и выходов маскируются. Если Langfuse выключен или не настроен, результаты и журнал доступны в стенде обычным способом.
 
 ## Бриф заказчика
 

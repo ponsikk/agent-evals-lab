@@ -28,6 +28,11 @@ jobs:
       - run: docker compose up -d --build --wait
       - name: Exercise graph, A2A, retrieval and semantic scoring
         run: docker compose exec -T -e QDRANT_URL=http://qdrant:6333 web python -m unittest discover -s tests -p 'test_*.py' -v
+      - uses: astral-sh/setup-uv@v6
+      - name: Exercise retrieval and DeepEval with mocked models
+        env:
+          DEEPEVAL_TELEMETRY_OPT_OUT: "1"
+        run: uv run --locked --python 3.12 --no-default-groups --group dev --group evals python -m pytest -q tests/retrieval tests/evals
       - if: always()
         run: docker compose down -v
 

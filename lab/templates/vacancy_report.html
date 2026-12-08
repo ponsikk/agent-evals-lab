@@ -2,6 +2,7 @@
 <a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
 <form method="post" action="/vacancies/{{ s.id }}/improvement" class="codex-task">
 <div class="actions">
+<a href="/vacancies/{{ s.id }}/improvement">Открыть промпт для Codex →</a>
 <button type="submit">Скачать задачу для Codex</button>
 {% if has_activity %}<a href="/vacancies/activity/{{ s.id }}">Открыть подробный журнал проверки →</a>{% endif %}
 </div>
@@ -85,12 +86,18 @@
 <p>Если в колонке требований есть частичные совпадения или пробелы и у вас есть соответствующий опыт, добавьте в эталонное резюме конкретный пример с ролью, периодом и контекстом применения. Затем повторите проверку.</p>
 {% endif %}
 {% if s.trace %}<details><summary>Решения агента</summary>{% for e in s.trace %}<p>{{ 'Уточняющий поиск' if e.action == 'search' else 'Переход к черновику' }} · {{ e.reason }}{% if e.query %}<small>Требование {{ e.index }} · {{ e.query }} → {{ e.facts|join(', ') }}</small>{% endif %}</p>{% endfor %}</details>{% endif %}
-<details><summary>Источники совпадений · Qdrant и граф</summary>{% for item in s.retrieval %}<p>{{ s.criteria[loop.index0] }}<small>Векторный поиск · {{ item.vector|join(', ') }}</small>{% for f,entities in item.graph.items() %}<small>Требование → {{ entities|join(', ') }} → {{ f }}</small>{% endfor %}<small>Кандидаты после объединения · {{ item.fused|join(', ') }}</small></p>{% endfor %}</details>
+<details><summary>Источники совпадений · Qdrant и граф</summary>{% for item in s.retrieval %}<p>{{ s.criteria[loop.index0] }}<small>{{ 'Qdrant · Dense + BM25 + RRF' if item.mode == 'hybrid' else 'Векторный поиск' }} · {{ item.vector|join(', ') }}</small>{% for f,entities in item.graph.items() %}<small>Требование → {{ entities|join(', ') }} → {{ f }}</small>{% endfor %}<small>{{ 'Cross-Encoder · факты для автора' if item.mode == 'hybrid' else 'Кандидаты после объединения' }} · {{ item.fused|join(', ') }}</small></p>{% endfor %}</details>
 </section>
 <section>
 {% if s.execution_steps %}
-{% set node_names = {'extract':'Извлечение требований', 'search':'Поиск фактов', 'investigate':'Решение об уточняющем поиске', 'draft':'Подготовка черновика', 'audit':'Ревью', 'revise':'Доработка'} %}
+{% set node_names = {
+'extract':'Извлечение требований', 'decompose_query':'Разбиение запросов', 'search':'Поиск фактов',
+'grade_retrieval':'Оценка релевантности выдачи', 'rewrite_query':'Уточнение запросов',
+'investigate':'Решение об уточняющем поиске', 'draft':'Подготовка черновика',
+'audit':'Ревью', 'revise':'Доработка'
+} %}
 <details><summary>Этапы выполнения</summary>
+{% if s.search_attempts %}<p>Раунды поиска · {{ s.search_attempts }}</p>{% endif %}
 <ol>{% for step in s.execution_steps %}<li>{{ node_names[step.node] }} · {{ step.duration_ms }} мс</li>{% endfor %}</ol>
 </details>
 {% endif %}

@@ -37,22 +37,27 @@ def entities(text):
     return found
 
 
-def evidence_paths(facts, criteria, vector_lists):
+def technology_paths(facts, criteria):
     by_entity = defaultdict(list)
     for key, fact in facts.items():
         for entity in entities(fact):
             by_entity[entity].append(key)
-    results = []
-    for criterion, vector_ids in zip(criteria, vector_lists, strict=True):
+    for criterion in criteria:
         paths = defaultdict(list)
         for entity in sorted(entities(criterion)):
             for key in by_entity[entity]:
                 paths[key].append(entity)
+        yield dict(paths)
+
+
+def evidence_paths(facts, criteria, vector_lists):
+    results = []
+    for paths, vector_ids in zip(technology_paths(facts, criteria), vector_lists, strict=True):
         graph_ids = sorted(paths, key=lambda key: (-len(paths[key]), key))
         scores = defaultdict(float)
         for channel in (vector_ids, graph_ids):
             for rank, key in enumerate(channel, 1):
                 scores[key] += 1 / (60 + rank)
         ranked = sorted(scores, key=lambda key: (-scores[key], key))[:5]
-        results.append({"vector": vector_ids, "graph": dict(paths), "fused": ranked})
+        results.append({"vector": vector_ids, "graph": paths, "fused": ranked})
     return results

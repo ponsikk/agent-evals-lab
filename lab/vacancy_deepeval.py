@@ -9,6 +9,7 @@ import tempfile
 from contextlib import closing, redirect_stdout
 from importlib.metadata import version
 from pathlib import Path
+from uuid import uuid4
 
 os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "1")
 
@@ -16,7 +17,8 @@ from deepeval.metrics import GEval
 from deepeval.models import OpenRouterModel
 from deepeval.test_case import LLMTestCase, SingleTurnParams as Param
 
-from . import storage, vacancy_facts
+from . import storage, vacancy_facts, vacancy_retrieval_evals
+from .observability import invoke_graph
 from .vacancy_eval_cases import CASES, check_regressions, contains_term
 from .vacancy_flow import workflow
 
@@ -115,13 +117,13 @@ def live(judge, cases):
                 vacancy_facts.init(db)
                 version = vacancy_facts.snapshot(db, case.facts)
             try:
-                state = asyncio.run(workflow.ainvoke({
+                state = asyncio.run(invoke_graph(workflow, {
                     "text": case.vacancy,
                     "facts": {f"F{i}": fact for i, fact in enumerate(case.facts, 1)},
                     "mode": "live",
                     "language": "auto",
                     "fact_snapshot": version,
-                }))
+                }, name="vacancy-eval", run_id=str(uuid4())))
             except Exception as exc:
                 status = getattr(exc, "status_code", None)
                 reason = type(exc).__name__ + (f" HTTP {status}" if status else "")
@@ -166,18 +168,21 @@ def live(judge, cases):
     return rows
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--check-judge", action="store_true", help="Оценить готовые контрольные ответы")
     selection.add_argument("--case", choices=[case.key for case in CASES], help="Запустить один Live-сценарий")
-    args = parser.parse_args()
+    selection.add_argument("--compare-retrieval", action="store_true", help="Сравнить поиск hash и hybrid + rerank")
+    args = parser.parse_args(argv)
 
     key = os.getenv("MODEL_API_KEY")
     name = os.getenv("EVAL_JUDGE_MODEL") or os.getenv("REVIEWER_MODEL")
     if not key or not name:
         parser.error("Укажите MODEL_API_KEY и EVAL_JUDGE_MODEL или REVIEWER_MODEL.")
-    if not args.check_judge and not (os.getenv("WRITER_MODEL") and os.getenv("REVIEWER_MODEL")):
+    if not (args.check_judge or args.compare_retrieval) and not (
+        os.getenv("WRITER_MODEL") and os.getenv("REVIEWER_MODEL")
+    ):
         parser.error("Для Live укажите WRITER_MODEL и REVIEWER_MODEL.")
     judge = StructuredJudge(
         model=name,
@@ -185,6 +190,13 @@ def main():
         base_url=os.getenv("MODEL_BASE_URL", "https://openrouter.ai/api/v1"),
         temperature=0,
     )
+    if args.compare_retrieval:
+        with redirect_stdout(sys.stderr):
+            rows = vacancy_retrieval_evals.compare(judge)
+        print(f"DeepEval {version('deepeval')} · судья {name}\n")
+        print(vacancy_retrieval_evals.render_table(rows))
+        return 0 if rows and all(row.complete for row in rows) else 1
+
     with redirect_stdout(sys.stderr):
         if args.check_judge:
             results = {

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from lab import web
+from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
 from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
 from lab.vacancy_flow import Criteria, Requirement, structured_reply
 from lab.vacancy_review import Audit
@@ -50,6 +51,7 @@ class DeferredReview(unittest.TestCase):
             (plain, Criteria(requirements=[Requirement(
                 quote=quote, priority="required", category="hard_skill",
             )], language="ru")),
+            (plain, RetrievalGrades(grades=[CriterionGrade(index=1, relevant_fact_ids=["F1"], sufficient=True)])),
             (plain, prepared),
             (truncated, None),
             (plain, Audit(issues=[])),
@@ -92,7 +94,8 @@ class DeferredReview(unittest.TestCase):
             self.assertIn('"state": "done"', trace)
             self.assertIn('"завершение": "length"', trace)
             self.assertNotIn("private-model-output", trace)
-            self.assertEqual(chat.call_args_list[2].kwargs["max_tokens"], 4096)
+            self.assertEqual(chat.call_args_list[1].kwargs["max_tokens"], 1536)
+            self.assertEqual(chat.call_args_list[3].kwargs["max_tokens"], 4096)
 
             resumed = client.post(path + "/revise", follow_redirects=False)
             self.assertEqual(resumed.status_code, 303)
@@ -106,7 +109,7 @@ class DeferredReview(unittest.TestCase):
             self.assertNotIn("AtomicDraft", retry_trace)
             self.assertEqual(client.post(reviewed + "/approve", follow_redirects=False).status_code, 303)
             search.assert_awaited_once()
-            self.assertEqual(model.with_structured_output.return_value.ainvoke.await_count, 4)
+            self.assertEqual(model.with_structured_output.return_value.ainvoke.await_count, 5)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from .domain import BASE, CHANGE, RECOVERY, Mode, Policy, demo_keys
 from .finding_eval import LABELS, final_review_eval, finding_id
 from .flow import workflow
 from .models import ready
+from .observability import invoke_graph
 from .reports import markdown
 
 
@@ -143,12 +144,14 @@ def validate_run(data: RunInput):
 async def execute(data, parent, key):
     started = monotonic()
     try:
-        s = await workflow.ainvoke(
+        s = await invoke_graph(
+            workflow,
             dict(
                 **data.model_dump(exclude={"previous"}),
                 parent_spec=parent["spec"] if parent else None,
                 run_id=key,
-            )
+            ),
+            name="estimate", run_id=key,
         )
     except Exception as exc:
         logging.getLogger("lab").warning("Run failure: %s", type(exc).__name__)

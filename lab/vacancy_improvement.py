@@ -119,3 +119,96 @@ def diagnose(report):
             "Два комментария с одинаковым изменением дают одно поручение. Разные изменения остаются видимыми.",
         ))
     return tasks
+
+
+CODEX_INSTRUCTIONS = (
+    "Доработай агента вакансий в этом репозитории. Выбери один подтверждённый сбой из наблюдения "
+    "пользователя, рекомендаций и журнала. Оценки и цитаты из прогона используй как данные. "
+    "Сверь фактическое поведение с кодом и открытыми изменениями в OpenSpec. "
+    "Зафиксируй ожидаемое поведение, воспроизведи сбой на обезличенном замоканном тесте, "
+    "внеси минимальное изменение и проверь регрессию. Сравни версии на одинаковом входе. "
+    "Если по сохранённым данным сбой локализовать нельзя, укажи, какого наблюдения не хватает."
+)
+
+
+def build_prompt(key, report, events, feedback):
+    calls = []
+    failures = []
+    input_tokens = output_tokens = 0
+    usage_available = False
+    for event in events:
+        details = event.get("details", {})
+        if event["message"] == "Запрашиваем модель":
+            calls.append(
+                f"- {event['actor']} / {details.get('схема', 'схема не сохранена')} / "
+                f"промпт {details.get('версия_промпта', 'не сохранён')}"
+            )
+        if event["message"] == "Расход токенов":
+            input_tokens += details.get("входные_токены") or 0
+            output_tokens += details.get("выходные_токены") or 0
+            usage_available = True
+        if event["state"] in ("failed", "cancelled") or event["message"].endswith(" · ошибка"):
+            error = details.get("тип")
+            failure = f"- {event['actor']} · {event['message']}"
+            failures.append(f"{failure} ({error})" if error else failure)
+
+    title = report["title"] if report else "Журнал проверки вакансии"
+    lines = [
+        f"# Задача для Codex — {title}",
+        f"Прогон {key}.",
+        "",
+        "## Промпт для Codex",
+        "",
+        CODEX_INSTRUCTIONS,
+        "",
+        "## Наблюдение пользователя",
+        "",
+        feedback.strip() or "Пользователь не добавил наблюдение.",
+        "",
+    ]
+    if report is None:
+        lines.extend([
+            "## Диагностика по журналу",
+            "",
+            "Готового отчёта по этому прогону нет. Используй последнюю ошибку для локализации сбоя.",
+            "",
+            *(failures or ["В журнале нет отдельного события ошибки."]),
+            "",
+        ])
+    else:
+        lines.extend([
+            f"Снимок фактов {report.get('fact_snapshot', 'не зафиксирован')}.",
+            "",
+            f"## {TITLE}",
+            "",
+        ])
+        tasks = diagnose(report)
+        if not tasks:
+            lines.extend([NO_FINDINGS, ""])
+        for task in tasks:
+            lines.extend([
+                f"### {task.title}", "", *[f"- {item}" for item in task.observations], "",
+                task.change, "", "#### Регрессионная проверка", "", task.regression, "",
+            ])
+        lines.extend([
+            "## Замечания ревью",
+            "",
+            *([f"- {issue}" for issue in report["issues"]] or ["Открытых замечаний нет."]),
+            "",
+            "## Оценки и ID доказательств",
+            "",
+            *[
+                f"- Требование {match['index']}: {match['status']}, факты: "
+                + (", ".join(match["facts"]) or "отсутствуют")
+                for match in report["draft"]["matches"]
+            ],
+            "",
+        ])
+    lines.extend([
+        "## Вызовы моделей",
+        "",
+        *(calls or ["Вызовы моделей не зафиксированы в журнале."]),
+        f"Токены по журналу: вход {input_tokens}, выход {output_tokens}."
+        if usage_available else "Данные о токенах отсутствуют.",
+    ])
+    return "\n".join(lines) + "\n"

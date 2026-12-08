@@ -9,14 +9,40 @@ x-models: &models
   MODEL_BASE_URL: ${MODEL_BASE_URL:-https://openrouter.ai/api/v1}
   WRITER_MODEL: ${WRITER_MODEL:-}
   REVIEWER_MODEL: ${REVIEWER_MODEL:-}
+x-langfuse-client: &langfuse-client
+  LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+  LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-http://langfuse:3000}
+  LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+  LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+x-langfuse-server: &langfuse-server
+  DATABASE_URL: postgresql://langfuse:${LANGFUSE_DB_PASSWORD:-langfuse-local-db}@langfuse-db:5432/langfuse
+  SALT: ${LANGFUSE_SALT:-}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-}
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+  CLICKHOUSE_MIGRATION_URL: clickhouse://langfuse-clickhouse:9000
+  CLICKHOUSE_USER: langfuse
+  CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:-langfuse-local-clickhouse}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: langfuse-redis
+  REDIS_PORT: 6379
+  REDIS_AUTH: ${LANGFUSE_REDIS_PASSWORD:-langfuse-local-redis}
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-s3:8333
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_PASSWORD:-langfuse-local-storage}
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
 services:
   web:
     <<: *python
     build: .
     environment:
-      <<: *models
+      <<: [*models, *langfuse-client]
       SECOND_REVIEWER_MODEL: ${SECOND_REVIEWER_MODEL:-}
       QDRANT_URL: http://qdrant:6333
+      VACANCY_SEARCH_MODE: ${VACANCY_SEARCH_MODE:-hash}
+      FASTEMBED_CACHE_PATH: /model-cache
       ESTIMATOR_URL: http://estimator:8001
       LAB_DB: /data/runs.sqlite3
     ports:
@@ -24,6 +50,7 @@ services:
     volumes:
       - reports:/data
       - activity:/activity
+      - vacancy-models:/model-cache
     depends_on:
       estimator:
         condition: service_healthy
@@ -58,13 +85,18 @@ services:
       context: .
       target: vacancy-evals
     environment:
+      <<: *langfuse-client
       MODEL_API_KEY: ${MODEL_API_KEY:-}
       MODEL_BASE_URL: ${MODEL_BASE_URL:-https://openrouter.ai/api/v1}
       WRITER_MODEL: ${WRITER_MODEL:-}
       REVIEWER_MODEL: ${REVIEWER_MODEL:-}
       EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-}
       QDRANT_URL: http://qdrant:6333
+      VACANCY_SEARCH_MODE: ${VACANCY_SEARCH_MODE:-hash}
+      FASTEMBED_CACHE_PATH: /model-cache
       DEEPEVAL_TELEMETRY_OPT_OUT: "1"
+    volumes:
+      - vacancy-models:/model-cache
     depends_on:
       - qdrant
   qdrant:
@@ -72,7 +104,110 @@ services:
     restart: unless-stopped
     volumes:
       - analogs:/qdrant/storage
+  langfuse:
+    profiles: ["observability"]
+    image: langfuse/langfuse:3
+    restart: unless-stopped
+    environment:
+      <<: *langfuse-server
+      HOSTNAME: 0.0.0.0
+      NEXTAUTH_URL: http://localhost:${LANGFUSE_PORT:-3000}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-}
+    ports:
+      - "127.0.0.1:${LANGFUSE_PORT:-3000}:3000"
+    depends_on: &langfuse-storage
+      langfuse-db:
+        condition: service_healthy
+      langfuse-clickhouse:
+        condition: service_healthy
+      langfuse-redis:
+        condition: service_healthy
+      langfuse-s3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/public/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 36
+      start_period: 30s
+  langfuse-worker:
+    profiles: ["observability"]
+    image: langfuse/langfuse-worker:3
+    restart: unless-stopped
+    environment:
+      <<: *langfuse-server
+    depends_on:
+      <<: *langfuse-storage
+      langfuse:
+        condition: service_healthy
+  langfuse-db:
+    profiles: ["observability"]
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_DB: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_DB_PASSWORD:-langfuse-local-db}
+    volumes:
+      - langfuse-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "langfuse", "-d", "langfuse"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  langfuse-clickhouse:
+    profiles: ["observability"]
+    image: clickhouse/clickhouse-server:25.8-alpine
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:-langfuse-local-clickhouse}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - langfuse-clickhouse:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  langfuse-redis:
+    profiles: ["observability"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${LANGFUSE_REDIS_PASSWORD:-langfuse-local-redis}", "--maxmemory-policy", "noeviction"]
+    environment:
+      REDISCLI_AUTH: ${LANGFUSE_REDIS_PASSWORD:-langfuse-local-redis}
+    volumes:
+      - langfuse-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  langfuse-s3:
+    profiles: ["observability"]
+    image: chrislusf/seaweedfs:4.39
+    restart: unless-stopped
+    command: ["mini", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: langfuse
+      AWS_SECRET_ACCESS_KEY: ${LANGFUSE_S3_PASSWORD:-langfuse-local-storage}
+      S3_BUCKET: langfuse
+    volumes:
+      - langfuse-s3:/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z -w 1 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
 volumes:
   reports:
   analogs:
   activity:
+  vacancy-models:
+  langfuse-postgres:
+  langfuse-clickhouse:
+  langfuse-redis:
+  langfuse-s3:
