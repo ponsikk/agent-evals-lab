@@ -14,6 +14,7 @@ from fastapi.templating import Jinja2Templates
 
 from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_facts
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, invalid_evidence_matches, workflow
+from .vacancy_improvement import NO_FINDINGS, TITLE as IMPROVEMENT_TITLE, diagnose
 from .vacancy_links import read_vacancy_link
 from .vacancy_sources import rvc_link, rvc_search, telegram_message
 from .vacancy_word import LIMIT, apply_edits, open_document
@@ -373,9 +374,14 @@ def download_word(key: str):
 
 @router.get("/{key}")
 def report(request: Request, key: str):
+    saved = get(key)
     return templates.TemplateResponse(
         request=request, name="vacancy_report.html",
-        context={"s": get(key), "has_activity": activity.status(key, kind="vacancy") is not None},
+        context={
+            "s": saved, "has_activity": activity.status(key, kind="vacancy") is not None,
+            "improvement_title": IMPROVEMENT_TITLE, "improvements": diagnose(saved),
+            "no_improvements": NO_FINDINGS,
+        },
     )
 
 
@@ -388,29 +394,42 @@ async def revise_report(key: str):
         or not original.get("ranked")
     ):
         raise HTTPException(409, "Этот отчёт не требует автоматической доработки.")
+    retry_key = str(uuid4())
+    activity.begin(
+        retry_key, original["title"], kind="vacancy",
+        message="Повторное ревью · загружен сохранённый черновик",
+    )
     try:
-        updated = await workflow.ainvoke(
-            {
-                **original,
-                "resume_review": True,
-                "review_history": [],
-                "execution_steps": [],
-                "revision_stopped": False,
-                "revision_stop_reason": "",
-            }
-        )
+        with vacancy_activity.observe(retry_key):
+            updated = await workflow.ainvoke(
+                {
+                    **original,
+                    "resume_review": True,
+                    "review_history": [],
+                    "execution_steps": [],
+                    "revision_stopped": False,
+                    "revision_stop_reason": "",
+                }
+            )
+            report = {**original, **updated, "id": retry_key, "previous_report": key}
+            if original.get("eval_result"):
+                report["eval_result"] = vacancy_evals.grade(updated["draft"]["matches"])
+            report.pop("approved", None)
+            response = persist_report(report)
+    except asyncio.CancelledError:
+        activity.emit(retry_key, "Десктоп", "Повторное ревью остановлено", "cancelled")
+        raise
     except Exception as exc:
         logging.getLogger(__name__).warning(
             "Vacancy re-review failed: %s", type(exc).__name__
         )
+        activity.emit(retry_key, "Стенд", "Повторное ревью завершилось ошибкой", "failed",
+                      details=vacancy_activity.failure(exc))
         raise HTTPException(
             502, "Не удалось завершить доработку. Исходный отчёт доступен."
         ) from exc
-    report = {**original, **updated, "id": str(uuid4()), "previous_report": key}
-    if original.get("eval_result"):
-        report["eval_result"] = vacancy_evals.grade(updated["draft"]["matches"])
-    report.pop("approved", None)
-    return persist_report(report)
+    activity.emit(retry_key, "SQLite", "Отчёт сохранён", "done")
+    return response
 
 
 @router.post("/{key}/improvement")
@@ -432,12 +451,24 @@ def export_improvement(key: str, feedback: Annotated[str, Form(max_length=2000)]
             output_tokens += details.get("выходные_токены") or 0
             usage_available = True
 
+    recommendations = [
+        line
+        for task in diagnose(report)
+        for line in (
+            f"### {task.title}", "", *[f"- {item}" for item in task.observations], "",
+            task.change, "", "#### Регрессионная проверка", "", task.regression, "",
+        )
+    ]
     body = [
         f"# Задача для Codex — {report['title']}",
         f"Прогон: {key}. Снимок фактов: {report.get('fact_snapshot', 'не зафиксирован')}.",
         "",
         "## Наблюдение пользователя",
         feedback.strip() or "Пользователь не добавил наблюдение.",
+        "",
+        f"## {IMPROVEMENT_TITLE}",
+        "",
+        *(recommendations or [NO_FINDINGS]),
         "",
         "## Замечания ревью",
         *([f"- {issue}" for issue in report["issues"]] or ["Открытых замечаний нет."]),
@@ -454,11 +485,9 @@ def export_improvement(key: str, feedback: Annotated[str, Form(max_length=2000)]
         f"Токены по журналу: вход {input_tokens}, выход {output_tokens}."
         if usage_available else "Данные о токенах отсутствуют.",
         "",
-        "## Что проверить",
-        "Определи этап возникновения ошибки: извлечение, поиск, привязка к роли и периоду, "
-        "оценка или ревью. Сформулируй ожидаемое поведение, опираясь на свидетельства. "
-        "Предложи минимальное изменение и регрессионный Eval. "
-        "Сравни текущую и предлагаемую версии на одинаковых входных данных.",
+        "## Порядок доработки",
+        "Сначала зафиксируй ожидаемое поведение через OpenSpec и обезличенный регрессионный тест. "
+        "Затем сравни текущую и предлагаемую реализации на одинаковых входных данных.",
     ]
     return PlainTextResponse(
         "\n".join(body) + "\n",

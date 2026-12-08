@@ -19,7 +19,7 @@ def model_actor(role):
     return f"LangChain · {provider} · {os.getenv(role + '_MODEL', role)}"
 
 
-def chat(role: str):
+def chat(role: str, *, max_tokens: int | None = None):
     if not os.getenv("MODEL_API_KEY") or not os.getenv(role + "_MODEL"):
         raise ValueError(f"Для Live заполните MODEL_API_KEY и {role}_MODEL.")
     return ChatOpenAI(
@@ -29,6 +29,7 @@ def chat(role: str):
         timeout=60,
         max_retries=1,
         temperature=0,
+        max_tokens=max_tokens,
     )
 
 

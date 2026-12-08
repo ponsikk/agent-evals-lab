@@ -8,3 +8,7 @@ nav{flex-wrap:wrap}#analyze input:not([type=hidden]),input[name=query],input[nam
 }
 .vacancy-timeline #retry-link { margin-top: 1rem; }
 .vacancy-timeline #retry-link:not([hidden]) { display: inline-block; }
+
+.codex-task { margin-bottom: 18px; }
+.codex-task button { width: auto; margin-top: 0; }
+.codex-task summary { cursor: pointer; }

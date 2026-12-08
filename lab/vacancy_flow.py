@@ -33,6 +33,8 @@ DEMO_JOB = "Ищем Python-разработчика. Нужен FastAPI. Обя
 
 MAX_REQUIREMENTS = 15
 MAX_CONTEXT_ITEMS = 5
+REVIEW_OUTPUT_LIMIT = 4096
+REVIEW_UNAVAILABLE = "Ревью не завершилось. Черновик сохранён."
 
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
@@ -100,6 +102,7 @@ class State(TypedDict, total=False):
     revision_stop_reason: str
     review_reference_errors: list[str]
     review_notes: list[dict]
+    review_failed: bool
     needs_resume_update: bool
     resume_reason: str
 
@@ -160,34 +163,50 @@ async def structured_reply(role, schema, messages):
             ),
             *messages[1:],
         ]
-    model = chat(role).with_structured_output(schema, method=method, include_raw=True)
+    client = chat(role, max_tokens=REVIEW_OUTPUT_LIMIT) if schema is Audit else chat(role)
+    model = client.with_structured_output(schema, method=method, include_raw=True)
     actor = model_actor(role)
     details = {
         "схема": schema.__name__,
         "формат": method,
         "версия_промпта": vacancy_facts.digest(messages[0][1])[:12],
     }
+    if schema is Audit:
+        details["лимит_выходных_токенов"] = REVIEW_OUTPUT_LIMIT
     for attempt in (1, 2):
         started = perf_counter()
+        finish = None
+        truncated = False
         trace.emit(actor, "Запрашиваем модель", **details, попытка=attempt)
         try:
             response = await model.ainvoke(messages)
-            usage = response["raw"].usage_metadata or {}
+            raw = response["raw"]
+            usage = raw.usage_metadata or {}
+            metadata = raw.response_metadata
+            finish = metadata.get("finish_reason") or metadata.get("stop_reason")
+            truncated = finish in ("length", "max_tokens")
             if usage:
                 trace.emit(
                     actor, "Расход токенов",
                     входные_токены=usage.get("input_tokens"),
                     выходные_токены=usage.get("output_tokens"),
                 )
-            if response["parsing_error"] is not None:
-                raise response["parsing_error"]
+            if truncated:
+                raise OutputParserException("Генерация остановилась на лимите токенов.")
+            if (error := response["parsing_error"]) is not None:
+                if isinstance(error, (ValidationError, OutputParserException)):
+                    raise error
+                raise OutputParserException("Ответ не соответствует ожидаемой схеме.") from error
             result = response["parsed"]
+            if not isinstance(result, schema):
+                raise OutputParserException("Модель не вернула типизированный результат.")
         except (ValidationError, OutputParserException) as exc:
             trace.emit(
                 actor, "Ответ не прошёл проверку формата",
-                **details, **trace.failure(exc), длительность_мс=trace.duration(started),
+                **details, **trace.failure(exc), завершение=finish,
+                длительность_мс=trace.duration(started),
             )
-            if attempt == 2:
+            if attempt == 2 or (schema is Audit and truncated):
                 raise
             messages = [
                 *messages,
@@ -207,7 +226,7 @@ async def structured_reply(role, schema, messages):
         else:
             trace.emit(
                 actor, "Ответ модели получен",
-                **details, длительность_мс=trace.duration(started),
+                **details, завершение=finish, длительность_мс=trace.duration(started),
             )
             return result
 
@@ -581,7 +600,7 @@ async def audit(s):
         for index in invalid_evidence_matches(s)
     )
     trace.emit("Python", "Проверены оценки и ссылки на факты", замечания=issues.copy())
-    decision = {}
+    decision = {"review_failed": False}
     if s["mode"] == "live":
         evidence = available_evidence(s)
         review_draft = {
@@ -597,48 +616,57 @@ async def audit(s):
                 for match in matches
             ],
         }
-        review = await ask(
-            "REVIEWER",
-            Audit,
-            EVIDENCE_RULES
-            + "Сверь оценки, включая атомы sub_checks, объяснения, правки и письмо с фактами, ролью и периодом. "
-            "Верни список issues с issue_type и comment. "
-            "unsupported_claim — цитата утверждает неподтверждённый факт. "
-            "role_mismatch — цитата переносит подтверждённый опыт в другую роль. "
-            "Для этих типов укажи field, точную quote без внешних кавычек, fact_id если применим, "
-            "и index если проверяешь explanation. Сверяй предложение с proposal_fact или единственным фактом. "
-            "status_disagreement — нужно изменить отдельную оценку. Если есть sub_checks, "
-            "укажи index требования, atom_index части и expected_atom_status. Итоговый статус вычисляет Python. "
-            "Одна отсутствующая часть не отменяет подтверждения других частей. "
-            "Для старого черновика без sub_checks укажи index и expected_status. "
-            "confirmed_gap — уже отражённый пробел или подтверждение частичного совпадения. "
-            "editorial_note — стилистика, формат или подтверждение корректной формулировки. "
-            "Если цитата соответствует факту, а вакансия требует более широкого опыта, это не unsupported_claim. "
-            "Например, подтверждённая разработка API остаётся верной фразой при пробеле в проектировании. "
-            "Отдельно заполни needs_resume_update и resume_reason для исходного резюме.",
-            {
-                "criteria": s["criteria"], "priorities": s.get("priorities", []),
-                "facts": evidence, "draft": review_draft, "language": s["language"],
-            },
-        )
-        changes, reference_errors, notes = review_findings(s["draft"], review, evidence)
-        issues.extend(changes)
-        issues.extend(reference_errors)
-        reason = review.resume_reason.strip()
-        decision = {
-            "needs_resume_update": review.needs_resume_update or not reason,
-            "resume_reason": reason,
-            "review_reference_errors": reference_errors,
-            "review_notes": notes,
-        }
-        trace.emit(
-            "Ревьюер", "Проверены совпадения и комплект отклика",
-            замечания=changes,
-            заметки=notes,
-            ссылки_не_прошли_проверку=reference_errors,
-            нужно_адаптировать_резюме=decision["needs_resume_update"],
-            обоснование=reason,
-        )
+        try:
+            review = await ask(
+                "REVIEWER",
+                Audit,
+                EVIDENCE_RULES
+                + "Сверь оценки, включая атомы sub_checks, объяснения, правки и письмо с фактами, ролью и периодом. "
+                "Верни список issues с issue_type и comment. "
+                "unsupported_claim — цитата утверждает неподтверждённый факт. "
+                "role_mismatch — цитата переносит подтверждённый опыт в другую роль. "
+                "Для этих типов укажи field, точную quote без внешних кавычек, fact_id если применим, "
+                "и index если проверяешь explanation. Сверяй предложение с proposal_fact или единственным фактом. "
+                "status_disagreement — нужно изменить отдельную оценку. Если есть sub_checks, "
+                "укажи index требования, atom_index части и expected_atom_status. Итоговый статус вычисляет Python. "
+                "Одна отсутствующая часть не отменяет подтверждения других частей. "
+                "Для старого черновика без sub_checks укажи index и expected_status. "
+                "confirmed_gap — уже отражённый пробел или подтверждение частичного совпадения. "
+                "editorial_note — стилистика, формат или подтверждение корректной формулировки. "
+                "Если цитата соответствует факту, а вакансия требует более широкого опыта, это не unsupported_claim. "
+                "Например, подтверждённая разработка API остаётся верной фразой при пробеле в проектировании. "
+                "Отдельно заполни needs_resume_update и resume_reason для исходного резюме.",
+                {
+                    "criteria": s["criteria"], "priorities": s.get("priorities", []),
+                    "facts": evidence, "draft": review_draft, "language": s["language"],
+                },
+            )
+        except (APIConnectionError, APIStatusError, ValidationError, OutputParserException) as exc:
+            trace.emit("Ревьюер", REVIEW_UNAVAILABLE, **trace.failure(exc))
+            issues.append(REVIEW_UNAVAILABLE)
+            decision.update(
+                review_failed=True, review_reference_errors=[], review_notes=[],
+                resume_reason="", needs_resume_update=True,
+            )
+        else:
+            changes, reference_errors, notes = review_findings(s["draft"], review, evidence)
+            issues.extend(changes)
+            issues.extend(reference_errors)
+            reason = review.resume_reason.strip()
+            decision.update({
+                "needs_resume_update": review.needs_resume_update or not reason,
+                "resume_reason": reason,
+                "review_reference_errors": reference_errors,
+                "review_notes": notes,
+            })
+            trace.emit(
+                "Ревьюер", "Проверены совпадения и комплект отклика",
+                замечания=changes,
+                заметки=notes,
+                ссылки_не_прошли_проверку=reference_errors,
+                нужно_адаптировать_резюме=decision["needs_resume_update"],
+                обоснование=reason,
+            )
     return {
         "issues": issues,
         "review_history": [*s.get("review_history", []), issues],
@@ -684,6 +712,8 @@ async def revise(s):
 
 
 def after_audit(s):
+    if s.get("review_failed"):
+        return END
     actionable = any(issue not in s.get("review_reference_errors", []) for issue in s["issues"])
     if s["mode"] == "live" and actionable and len(s["review_history"]) < 2:
         trace.emit("LangGraph", "Возвращаем черновик автору", замечаний=len(s["issues"]))

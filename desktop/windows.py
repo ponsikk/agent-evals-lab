@@ -13,6 +13,7 @@ from uuid import uuid4
 import webview
 
 TITLE = "Agent Evals Lab"
+LAB_IMAGE = "agent-evals-lab:local"
 
 
 def repository() -> Path:
@@ -76,12 +77,17 @@ def start_stack(progress) -> str:
             "Ждём запуска Docker Engine.",
             "desktop", "start", timeout=180,
         )
-    stage(
-        "Готовим образ лаборатории",
-        "Docker проверяет кеш сборки. Если нужных слоёв нет, он скачает образы и установит зависимости.",
-        # An attestation changes the local image ID even for a cached build.
-        "compose", "build", "--provenance=false", "web", timeout=1200,
+    local_image = stage(
+        "Проверяем локальный образ",
+        "Ищем готовый образ лаборатории в Docker.",
+        "image", "ls", "--quiet", "--filter", f"reference={LAB_IMAGE}", timeout=20,
     )
+    if not local_image:
+        stage(
+            "Готовим образ лаборатории",
+            "Docker собирает образ и при необходимости скачивает базовые образы и зависимости.",
+            "compose", "build", "--provenance=false", "web", timeout=1200,
+        )
     stage(
         "Ждём готовности сервисов",
         "Compose запускает Qdrant, сметчик и веб-приложение, затем проверяет их состояние.",
@@ -132,7 +138,7 @@ def connect(window, session=None):
         window.load_html(
             page(
                 "Не удалось открыть стенд",
-                "Проверьте Docker Desktop и перезапустите приложение.\n\n" + str(exc),
+                str(exc),
             )
         )
         return

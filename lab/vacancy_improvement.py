@@ -1,0 +1,121 @@
+"""Derive development tasks from a saved vacancy run."""
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+
+from .vacancy_requirements import normalize_requirement
+from .vacancy_word import proposal_source
+
+# This is the persisted format produced in Python by review_findings.
+ATOMIC_ISSUE = re.compile(
+    r"Требование (\d+), «([^»]+)» → (confirmed|missing|needs_clarification): (.+)",
+    re.DOTALL,
+)
+ATOM_STATUS = {
+    "confirmed": "подтверждено",
+    "missing": "нет данных",
+    "needs_clarification": "нужно уточнить",
+}
+TITLE = "Доработки агента для Codex"
+NO_FINDINGS = "В сохранённом отчёте нет данных для конкретной задачи. Можно добавить своё наблюдение."
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    title: str
+    observations: tuple[str, ...]
+    change: str
+    regression: str
+
+
+def diagnose(report):
+    matches = {match["index"]: match for match in report["draft"]["matches"]}
+    source_errors = []
+    for index, match in matches.items():
+        if not match.get("proposal", "").strip() or (match["status"] != "gap" and proposal_source(match)):
+            continue
+        chosen = match.get("proposal_fact")
+        facts = ", ".join(match["facts"])
+        edit = f"Правка ссылается на {chosen}" if chosen else "Правка не указывает исходную строку"
+        evidence = f"подтверждение опирается на {facts}" if facts else "у требования нет подтверждённых фактов"
+        source_errors.append(f"Требование {index}. {edit}, {evidence}.")
+
+    review_targets = []
+    disputed = []
+    repeats = Counter()
+    for issue in report.get("issues", []):
+        finding = ATOMIC_ISSUE.fullmatch(issue)
+        if finding is None:
+            continue
+        index, label, expected, comment = finding.groups()
+        index = int(index)
+        atoms = {atom["check"]: atom for atom in matches.get(index, {}).get("sub_checks", [])}
+        atom = atoms.get(label)
+        if atom is None or atom["status"] == expected:
+            continue
+        key = index, label, expected
+        repeats[key] += 1
+        if repeats[key] > 1:
+            continue
+
+        comment_words = f" {normalize_requirement(comment)} "
+        other_targets = [
+            check for check, other in atoms.items()
+            if check != label and other["status"] == expected
+            and f" {normalize_requirement(check)} " in comment_words
+        ]
+        if len(other_targets) == 1 and f" {normalize_requirement(label)} " not in comment_words:
+            review_targets.append(
+                f"Требование {index}. В тексте замечание к «{label}» называет «{other_targets[0]}»."
+            )
+        elif atom["status"] == "confirmed" and atom.get("fact_id"):
+            disputed.append(
+                f"Требование {index}. «{label}» подтверждено по {atom['fact_id']}. "
+                f"Ревью предлагает «{ATOM_STATUS[expected]}»."
+            )
+
+    tasks = []
+    if report.get("review_failed"):
+        tasks.append(Recommendation(
+            "Ревью · Сбой ответа ревьюера",
+            ("Черновик сохранён. Типизированный вердикт для него не получен.",),
+            "По журналу проверить лимит генерации, формат ответа и причину завершения. "
+            "Повторять проверку сохранённого черновика с этапа ревью.",
+            "Пустой или усечённый ответ оставляет отчёт доступным и экспорт закрытым. "
+            "Повторное успешное ревью открывает ручное подтверждение.",
+        ))
+    if source_errors:
+        tasks.append(Recommendation(
+            "Автор и Word-экспорт · проверять источник правки",
+            tuple(source_errors),
+            "Проверять выбранный ID через proposal_source до передачи комплекта на ревью. "
+            "Если подтверждённой строки нет, снять предложение правки на этапе atomic_results.",
+            "Правка с ID вне подтверждённых фактов снята. Правка с подтверждённым ID доступна для экспорта.",
+        ))
+    if review_targets:
+        tasks.append(Recommendation(
+            "Ревью · сверять адрес замечания",
+            tuple(review_targets),
+            "Сопоставлять номер атома с проверяемым текстом. При расхождении сохранять замечание как "
+            "диагностику ревью и исключать его из поручений автору на этапе review_findings.",
+            "Замечание о соседнем атоме с верным статусом сохраняется в журнале и не запускает доработку.",
+        ))
+    if disputed:
+        tasks.append(Recommendation(
+            "Оценка доказательств · проверять смысл подтверждения",
+            tuple(disputed),
+            "На контрольном профиле проверить, подтверждает ли выбранный факт именно указанное действие "
+            "в нужном контексте. Различать применение инструмента кандидатом и функцию разработанного продукта. "
+            "Если подтверждения нет, убрать ссылку и пересчитать общий статус из атомов.",
+            "Смежный опыт сам по себе даёт пробел или уточнение. Прямое доказательство сохраняет подтверждение.",
+        ))
+    duplicate_count = sum(count - 1 for count in repeats.values())
+    if duplicate_count:
+        tasks.append(Recommendation(
+            "Ревью · Повторные замечания об одном изменении статуса",
+            (f"Лишних записей в этом прогоне — {duplicate_count}.",),
+            "Объединять замечания по требованию, атому и предложенному статусу до передачи автору.",
+            "Два комментария с одинаковым изменением дают одно поручение. Разные изменения остаются видимыми.",
+        ))
+    return tasks

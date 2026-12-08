@@ -1,12 +1,29 @@
 {% extends "layout.html" %}{% block content %}
 <a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
-{% if has_activity %}<p><a href="/vacancies/activity/{{ s.id }}">Открыть подробный журнал проверки →</a></p>{% endif %}
-<details><summary>Задача для Codex</summary>
-<form method="post" action="/vacancies/{{ s.id }}/improvement">
-<label>Ваше наблюдение<textarea name="feedback" maxlength="2000" rows="3"></textarea></label>
-<button>Скачать задачу</button>
-</form>
+<form method="post" action="/vacancies/{{ s.id }}/improvement" class="codex-task">
+<div class="actions">
+<button type="submit">Скачать задачу для Codex</button>
+{% if has_activity %}<a href="/vacancies/activity/{{ s.id }}">Открыть подробный журнал проверки →</a>{% endif %}
+</div>
+<details>
+<summary>Добавить наблюдение для Codex</summary>
+<label for="codex-feedback">Ваше наблюдение</label>
+<textarea id="codex-feedback" name="feedback" maxlength="2000" rows="3"></textarea>
 </details>
+</form>
+<section id="codex-improvements">
+<h2>{{ improvement_title }}</h2>
+{% for task in improvements %}
+<article>
+<h3>{{ task.title }}</h3>
+<ul>{% for item in task.observations %}<li>{{ item }}</li>{% endfor %}</ul>
+<p>{{ task.change }}</p>
+<p><strong>Регрессионная проверка</strong> {{ task.regression }}</p>
+</article>
+{% else %}
+<p>{{ no_improvements }}</p>
+{% endfor %}
+</section>
 {% if s.application_action %}
 {% set action = s.application_action %}
 <section><h2>Следующий шаг</h2>
@@ -47,7 +64,7 @@
 <section>
 <h2>Соответствие вакансии</h2>
 {% if s.criteria_limit_reached %}<p>Достигнут лимит критериев. В объявлении могут быть дополнительные условия.</p>{% endif %}
-{% if s.issues %}<p>Черновая оценка. Ревью выявило замечания.</p>{% endif %}
+{% if s.review_failed %}<p>Черновая оценка. Ревью прервалось.</p>{% elif s.issues %}<p>Черновая оценка. Ревью выявило замечания.</p>{% endif %}
 <p>{% for code,label in statuses.items() %}{{ label }} · {{ s.draft.matches | selectattr('status', 'equalto', code) | list | length }}{{ ' / ' if not loop.last else '' }}{% endfor %}</p>
 <div style="overflow-x:auto"><table>
 <thead><tr><th>Требование</th><th>Оценка и причина</th><th>Факты профиля</th></tr></thead>

@@ -230,7 +230,11 @@ class VacancyLinks(unittest.TestCase):
             self.assertNotIn("Пишу на Python", log)
             report = c.get(f"/vacancies/{key}").text
             self.assertIn("Открыть подробный журнал проверки", report)
-            self.assertLess(report.index("Задача для Codex"), report.index("Соответствие вакансии"))
+            self.assertLess(
+                report.index('<button type="submit">Скачать задачу для Codex</button>'),
+                report.index("<details"),
+            )
+            self.assertIn("Добавить наблюдение для Codex", report)
             self.assertIn("Резюме менять не требуется", report)
             self.assertNotIn("Замечания к комплекту", report)
             task = c.post(
