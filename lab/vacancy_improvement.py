@@ -97,6 +97,7 @@ def diagnose(report, events=()):
 
     review_targets = []
     disputed = []
+    unresolved_revision = []
     repeats = Counter()
     for issue in report.get("issues", []):
         finding = ATOMIC_ISSUE.fullmatch(issue)
@@ -123,15 +124,32 @@ def diagnose(report, events=()):
             review_targets.append(
                 f"Требование {index}. В тексте замечание к «{label}» называет «{other_targets[0]}»."
             )
-        elif atom["status"] == "confirmed" and atom.get("fact_id"):
+            continue
+        if atom["status"] == "confirmed" and atom.get("fact_id"):
             disputed.append(
                 f"Требование {index}. «{label}» подтверждено по {atom['fact_id']}. "
                 f"Ревью предлагает «{ATOM_STATUS[expected]}»."
+            )
+        if report.get("revision_stopped"):
+            actual = atom["status"]
+            unresolved_revision.append(
+                f"Требование {index} · «{label}». "
+                f"«{ATOM_STATUS[actual]}» → «{ATOM_STATUS[expected]}» ({actual} → {expected})."
             )
 
     tasks = []
     if report.get("review_failed"):
         tasks.append(review_failure(events))
+    if unresolved_revision:
+        reason = report.get("revision_stop_reason") or "Доработка оставила замечания открытыми."
+        tasks.append(Recommendation(
+            "Доработка · Автор оставил замечание открытым",
+            (reason, *unresolved_revision),
+            "Воспроизвести замечание и проверить, получает ли автор целевой статус указанного атома "
+            "и сохраняется ли изменение после нормализации черновика.",
+            "На контрольном примере с обоснованным замечанием автор обновляет целевой атом. "
+            "Граф повторно проверяет изменённый черновик.",
+        ))
     if source_errors:
         tasks.append(Recommendation(
             "Автор и Word-экспорт · проверять источник правки",
