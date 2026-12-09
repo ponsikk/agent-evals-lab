@@ -6,6 +6,13 @@ nav{flex-wrap:wrap}#analyze input:not([type=hidden]),input[name=query],input[nam
 @media (min-width: 651px) {
   .vacancy-timeline #timeline li { grid-template-columns: 7em minmax(9em, 20%) 1fr; }
 }
+.vacancy-timeline .actions:has(a:not([hidden])) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 0;
+  background: #18231e;
+}
 .vacancy-timeline #retry-link { margin-top: 1rem; }
 .vacancy-timeline #retry-link:not([hidden]) { display: inline-block; }
 
