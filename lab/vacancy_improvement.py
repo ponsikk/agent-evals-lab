@@ -4,6 +4,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
+from .vacancy_activity import RATE_LIMIT_SOURCES
 from .vacancy_requirements import normalize_requirement
 from .vacancy_word import proposal_source
 
@@ -29,7 +30,60 @@ class Recommendation:
     regression: str
 
 
-def diagnose(report):
+def review_failure(events):
+    event = next((
+        event for event in reversed(events)
+        if event.get("details", {}).get("схема") == "Audit"
+        and event["message"] in {"Ошибка запроса модели", "Ответ не прошёл проверку формата"}
+    ), None)
+    observations = ["Черновик сохранён. Типизированный вердикт для него не получен."]
+    title = "Ревью · Сбой ответа ревьюера"
+    change = "Зафиксировать в журнале тип ошибки, HTTP-статус или причину завершения Audit."
+    if event:
+        details = event["details"]
+        status = details.get("HTTP")
+        finish = details.get("завершение")
+        failure_fields = [event["actor"], "Audit", details.get("тип")]
+        if status is not None:
+            failure_fields.append(f"HTTP {status}")
+        if finish:
+            failure_fields.append(f"причина завершения {finish}")
+        observations.append(" · ".join(field for field in failure_fields if field))
+        if status == 429:
+            title = "Ревью · Ограничение частоты запросов"
+            source = details.get("источник_лимита")
+            if source in RATE_LIMIT_SOURCES:
+                observations.append(f"Источник ограничения — {RATE_LIMIT_SOURCES[source]} ({source}).")
+            else:
+                observations.append("Источник ограничения в журнале не установлен.")
+            retry_after = details.get("повтор_через_секунд")
+            if isinstance(retry_after, int):
+                observations.append(f"Retry-After: {retry_after} с.")
+            change = (
+                "Проверить обработку HTTP 429 на сохранённом черновике. "
+                "При повторе ревью учитывать Retry-After, если он получен."
+            )
+        elif finish in {"length", "max_tokens"}:
+            title = "Ревью · Ответ Audit усечён"
+            limit = details.get("лимит_выходных_токенов")
+            if isinstance(limit, int):
+                observations.append(f"Лимит ответа — {limit:,} выходных токенов.".replace(",", " "))
+            change = "Проверить размер структурированного ответа Audit и его лимит генерации."
+        elif event["message"] == "Ответ не прошёл проверку формата":
+            title = "Ревью · Ответ Audit не соответствует схеме"
+            change = "Воспроизвести ошибку на замоканном ответе и проверить разбор схемы Audit."
+        else:
+            change = "Воспроизвести ошибку вызова Audit по коду ответа и типу ошибки в журнале."
+    else:
+        observations.append("В журнале нет события, объясняющего сбой Audit.")
+    return Recommendation(
+        title, tuple(observations), change,
+        "При сбое черновик доступен и экспорт закрыт. "
+        "Успешное повторное ревью сохранённого черновика открывает ручное подтверждение.",
+    )
+
+
+def diagnose(report, events=()):
     matches = {match["index"]: match for match in report["draft"]["matches"]}
     source_errors = []
     for index, match in matches.items():
@@ -77,14 +131,7 @@ def diagnose(report):
 
     tasks = []
     if report.get("review_failed"):
-        tasks.append(Recommendation(
-            "Ревью · Сбой ответа ревьюера",
-            ("Черновик сохранён. Типизированный вердикт для него не получен.",),
-            "По журналу проверить лимит генерации, формат ответа и причину завершения. "
-            "Повторять проверку сохранённого черновика с этапа ревью.",
-            "Пустой или усечённый ответ оставляет отчёт доступным и экспорт закрытым. "
-            "Повторное успешное ревью открывает ручное подтверждение.",
-        ))
+        tasks.append(review_failure(events))
     if source_errors:
         tasks.append(Recommendation(
             "Автор и Word-экспорт · проверять источник правки",
@@ -182,7 +229,7 @@ def build_prompt(key, report, events, feedback):
             f"## {TITLE}",
             "",
         ])
-        tasks = diagnose(report)
+        tasks = diagnose(report, events)
         if not tasks:
             lines.extend([NO_FINDINGS, ""])
         for task in tasks:

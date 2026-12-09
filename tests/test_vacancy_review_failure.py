@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+from openai import RateLimitError
 
 from lab import web
 from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
@@ -33,6 +35,35 @@ class EmptyReview(unittest.IsolatedAsyncioTestCase):
 
 class DeferredReview(unittest.TestCase):
     def test_truncated_review_preserves_draft_and_allows_resume_from_audit(self):
+        truncated = AIMessage(
+            content="private-model-output",
+            response_metadata={"finish_reason": "length"},
+            usage_metadata={"input_tokens": 50, "output_tokens": 4096, "total_tokens": 4146},
+        )
+        self.check_recovery(
+            {"raw": truncated, "parsed": None, "parsing_error": None},
+            expected="Ответ Audit усечён", trace_field='"завершение": "length"',
+            evidence=("length", "4 096"),
+        )
+
+    def test_rate_limit_diagnosis_and_manual_retry(self):
+        response = httpx.Response(
+            429, request=httpx.Request("POST", "https://example.com/chat/completions"),
+            headers={"Retry-After": "8", "X-Private-Header": "private-transport-data"},
+        )
+        rate_limit = RateLimitError(
+            "private-model-output", response=response,
+            body={"error": {"metadata": {
+                "limit_source": "upstream_provider_shared_pool", "raw": "private-transport-data",
+            }}},
+        )
+        self.check_recovery(
+            rate_limit, expected="Ограничение частоты запросов",
+            trace_field='"HTTP": 429',
+            evidence=("Audit", "upstage/solar-mini-4-5", "HTTP 429", "upstream_provider_shared_pool", "Retry-After: 8 с"),
+        )
+
+    def check_recovery(self, failed_reply, *, expected, trace_field, evidence):
         quote = "Нужен Python"
         prepared = AtomicDraft(
             matches=[AtomicMatch(
@@ -41,11 +72,6 @@ class DeferredReview(unittest.TestCase):
             )],
             resume="Разрабатывал на Python", letter="Могу рассказать о разработке на Python.",
         )
-        truncated = AIMessage(
-            content="private-model-output",
-            response_metadata={"finish_reason": "length"},
-            usage_metadata={"input_tokens": 50, "output_tokens": 4096, "total_tokens": 4146},
-        )
         plain = AIMessage(content="")
         outputs = [
             (plain, Criteria(requirements=[Requirement(
@@ -53,14 +79,15 @@ class DeferredReview(unittest.TestCase):
             )], language="ru")),
             (plain, RetrievalGrades(grades=[CriterionGrade(index=1, relevant_fact_ids=["F1"], sufficient=True)])),
             (plain, prepared),
-            (truncated, None),
             (plain, Audit(issues=[])),
         ]
         model = Mock()
-        model.with_structured_output.return_value.ainvoke = AsyncMock(side_effect=[
+        replies = [
             {"raw": raw, "parsed": parsed, "parsing_error": None}
             for raw, parsed in outputs
-        ])
+        ]
+        replies.insert(3, failed_reply)
+        model.with_structured_output.return_value.ainvoke = AsyncMock(side_effect=replies)
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -89,10 +116,16 @@ class DeferredReview(unittest.TestCase):
             self.assertIn("Ревью не завершилось. Черновик сохранён.", report.text)
             self.assertIn(prepared.letter, report.text)
             self.assertEqual(client.post(path + "/approve").status_code, 409)
-            self.assertIn("Сбой ответа ревьюера", client.post(path + "/improvement").text)
+            prompt = client.post(path + "/improvement").text
+            for output in (report.text, prompt):
+                self.assertIn(expected, output)
+                for detail in evidence:
+                    self.assertIn(detail, output)
+                self.assertNotIn("private-transport-data", output)
             trace = client.get(f"/api/runs/{key}/events").text
             self.assertIn('"state": "done"', trace)
-            self.assertIn('"завершение": "length"', trace)
+            self.assertIn(trace_field, trace)
+            self.assertNotIn("private-transport-data", trace)
             self.assertNotIn("private-model-output", trace)
             self.assertEqual(chat.call_args_list[1].kwargs["max_tokens"], 1536)
             self.assertEqual(chat.call_args_list[3].kwargs["max_tokens"], 4096)

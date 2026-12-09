@@ -1,15 +1,20 @@
 """Regression from a saved vacancy report with fixed, synthetic evidence."""
 
+import asyncio
 import os
 import tempfile
 import unittest
 from html import unescape
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
 from lab import activity, vacancies, web
+from lab.vacancy_atoms import AtomicDraft
+from lab.vacancy_flow import atomic_results, revise
+from lab.vacancy_improvement import diagnose
+from lab.vacancy_review import Audit, review_findings
 
 
 class VacancyImprovement(unittest.TestCase):
@@ -69,6 +74,51 @@ class VacancyImprovement(unittest.TestCase):
         self.assertNotIn("Синтетическая исходная строка", exported.text)
         self.assertIn("Экспорт откроется после успешного ревью", page.text)
 
+
+    def test_unchanged_revision_explains_open_atomic_transition(self):
+        state = {
+            "id": "revision-fixture", "title": "Учебная вакансия", "mode": "live", "language": "ru",
+            "criteria": ["Разработка backend и production"], "criterion_sub_checks": [["backend", "production"]],
+            "facts": {"F1": "Разрабатывал API для тестового сервиса."}, "ranked": [["F1"]],
+        }
+        unchanged = AtomicDraft(
+            resume="Учебный профиль", letter="Учебное письмо",
+            matches=[{"index": 1, "explanation": "", "sub_checks": [
+                {"check": "backend", "status": "confirmed", "fact_id": "F1"},
+                {"check": "production", "status": "needs_clarification"},
+            ]}],
+        )
+        previous = atomic_results(state, unchanged).model_dump()
+        review = Audit(issues=[{
+            "issue_type": "status_disagreement", "index": 1, "atom_index": 2,
+            "expected_atom_status": "missing", "comment": "Эксплуатация в production не подтверждена.",
+        }])
+        issues, errors, _ = review_findings(previous, review, state["facts"])
+        state.update(draft=previous, issues=issues, review_reference_errors=errors)
+        with patch("lab.vacancy_flow.ask", new=AsyncMock(return_value=unchanged)):
+            stopped = asyncio.run(revise(state))
+        self.assertTrue(stopped["revision_stopped"])
+        report = {**state, **stopped}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {
+                "LAB_DB": str(Path(directory) / "reports.db"),
+                "ACTIVITY_DB": str(Path(directory) / "events.db"),
+            }),
+            TestClient(web.app) as client,
+        ):
+            vacancies.persist_report(report)
+            page = client.get("/vacancies/revision-fixture")
+            exported = client.post("/vacancies/revision-fixture/improvement")
+        for output in (page, exported):
+            self.assertEqual(output.status_code, 200)
+            self.assertIn("Автор вернул тот же черновик", output.text)
+            self.assertIn("Требование 1 · «production»", output.text)
+            self.assertIn("needs_clarification → missing", output.text)
+        self.assertEqual(diagnose({**report, "revision_stopped": False}), [])
+        corrected = previous["matches"][0]["sub_checks"][1]
+        corrected["status"] = "missing"
+        self.assertEqual(diagnose(report), [])
 
     def test_failed_journal_has_a_prompt_without_a_saved_report(self):
         with (

@@ -30,6 +30,41 @@ class VacancyAtomicChecks(unittest.IsolatedAsyncioTestCase):
             result = await extract({"mode": "live", "text": quote, "language": "auto"})
         self.assertEqual(result["criterion_sub_checks"], [[quote]])
 
+    async def test_tool_alternatives_and_code_review_get_separate_statuses(self):
+        for tools, quality, language in (
+            ("Практики с Claude Code, Codex или аналогами", "проверки качества AI-кода.", "ru"),
+            ("Experience with Claude Code, Codex or equivalent tools", "reviewing AI-generated code.", "en"),
+        ):
+            with self.subTest(language=language):
+                quote = tools + (" и " if language == "ru" else " and ") + quality
+                criteria_payload = {"language": language, "requirements": [{
+                    "quote": quote, "priority": "required", "category": "hard_skill",
+                    "sub_checks": [quote],
+                }]}
+                draft_payload = {
+                    "matches": [{"index": 1, "explanation": "", "sub_checks": [
+                        {"check": tools, "status": "confirmed", "fact_id": "F1"},
+                        {"check": quality, "status": "missing"},
+                    ]}],
+                    "resume": "Synthetic profile", "letter": "Synthetic letter",
+                }
+                state = {
+                    "mode": "live", "text": quote, "language": "auto", "ranked": [["F1"]],
+                    "facts": {"F1": "Used Codex to generate Python scripts."},
+                }
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    payloads = iter((criteria_payload, draft_payload))
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(next(payloads))
+                    criteria = await extract(state)
+                    result = await draft({**state, **criteria})
+                self.assertEqual(criteria["criterion_sub_checks"], [[tools, quality]])
+                match = result["draft"]["matches"][0]
+                self.assertEqual(match["status"], "partial")
+                self.assertEqual(
+                    [(atom["status"], atom["fact_id"]) for atom in match["sub_checks"]],
+                    [("confirmed", "F1"), ("missing", None)],
+                )
+
     async def test_extract_restores_the_required_stack_from_a_truncated_quote(self):
         payload = {"language": "ru", "requirements": [{
             "quote": "Опыт с Docker, Kubernetes", "priority": "required", "category": "hard_skill",

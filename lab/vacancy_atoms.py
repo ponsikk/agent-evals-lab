@@ -12,6 +12,11 @@ from .vacancy_requirements import (
 
 AtomicStatus = Literal["confirmed", "missing", "needs_clarification"]
 ALTERNATIVE = re.compile(r"\b(?:или|or)\b", re.IGNORECASE)
+ALTERNATIVE_FOLLOWUP = re.compile(
+    r"\b(?:или\s+(?:их\s+)?аналогами|or\s+(?:equivalents?|(?:equivalent|similar)\s+tools?))"
+    r"(?P<join>\s*,?\s+(?:и|and)\s+)(?=\w)",
+    re.IGNORECASE,
+)
 DURATION = re.compile(
     r"(?:от\s+|не менее\s+|минимум\s+|at least\s+)?\d+\s*\+?\s+(?:лет|год(?:а|ов)?|years?|месяц(?:а|ев)?|months?)\b",
     re.IGNORECASE,
@@ -55,6 +60,9 @@ class AtomicDraft(BaseModel):
 
 def planned_checks(quote, proposals):
     if ALTERNATIVE.search(quote):
+        followup = ALTERNATIVE_FOLLOWUP.search(quote)
+        if followup:
+            return [quote[:followup.start("join")], quote[followup.end():]]
         return [quote]
     parent = normalize_requirement(quote)
     original = f" {parent} "

@@ -375,14 +375,24 @@ def download_word(key: str):
     )
 
 
+def load_run_events(key):
+    events = []
+    cursor = 0
+    while batch := activity.events_after(key, cursor):
+        events.extend(json.loads(payload) for _, payload in batch)
+        cursor = batch[-1][0]
+    return events
+
+
 @router.get("/{key}")
 def report(request: Request, key: str):
     saved = get(key)
+    events = load_run_events(key) if saved.get("review_failed") else ()
     return templates.TemplateResponse(
         request=request, name="vacancy_report.html",
         context={
             "s": saved, "has_activity": activity.status(key, kind="vacancy") is not None,
-            "improvement_title": IMPROVEMENT_TITLE, "improvements": diagnose(saved),
+            "improvement_title": IMPROVEMENT_TITLE, "improvements": diagnose(saved, events),
             "no_improvements": NO_FINDINGS,
         },
     )
@@ -450,14 +460,9 @@ def improvement_context(key, feedback):
             raise HTTPException(409, "Промпт появится после завершения проверки.") from exc
         saved = None
 
-    events = []
-    cursor = 0
-    while batch := activity.events_after(key, cursor):
-        events.extend(json.loads(payload) for _, payload in batch)
-        cursor = batch[-1][0]
     return {
         "key": key, "saved": saved, "feedback": feedback,
-        "prompt": build_prompt(key, saved, events, feedback),
+        "prompt": build_prompt(key, saved, load_run_events(key), feedback),
     }
 
 
