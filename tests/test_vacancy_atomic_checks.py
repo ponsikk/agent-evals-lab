@@ -1,9 +1,13 @@
 """Regression tests for compound criteria using fixed model output."""
 
 import unittest
+from io import BytesIO
 from unittest.mock import AsyncMock, patch
+from zipfile import ZipFile
 
-from lab.vacancy_flow import draft, extract
+from lab.vacancy_flow import audit, draft, extract
+from lab.vacancy_review import Audit
+from lab.vacancy_word import DOCUMENT, WORD, apply_edits
 
 STACK = "Опыт с Docker, Kubernetes и AWS."
 
@@ -75,6 +79,60 @@ class VacancyAtomicChecks(unittest.IsolatedAsyncioTestCase):
             result = await extract({"mode": "live", "text": f"Обязательно: {STACK}", "language": "auto"})
         self.assertEqual(result["criteria"], [STACK])
         self.assertEqual(result["criterion_sub_checks"], [["Docker", "Kubernetes", "AWS"]])
+
+    async def test_proposal_source_is_checked_before_audit_without_changing_the_match(self):
+        quote = "Support a live product"
+        original = "Maintained a live service."
+        proposal = "Maintained a live service for its users."
+        state = {
+            "mode": "live", "language": "en", "criteria": [quote],
+            "criterion_sub_checks": [[quote]],
+            "facts": {"F10": original, "F7": "Built an internal prototype."},
+            "ranked": [["F10", "F7"]],
+        }
+        payload = {
+            "matches": [{
+                "index": 1, "explanation": "",
+                "sub_checks": [{"check": quote, "status": "confirmed", "fact_id": "F10"}],
+                "proposal": proposal,
+            }],
+            "resume": "Synthetic profile", "letter": "Synthetic letter",
+        }
+        for source in ("F7", "F10", ""):
+            with self.subTest(source=source):
+                payload["matches"][0]["proposal_fact"] = source
+                with (
+                    patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask,
+                    patch("lab.vacancy_flow.trace.emit") as emit,
+                ):
+                    ask.side_effect = lambda role, schema, prompt, data: (
+                        Audit(issues=[]) if schema is Audit else schema.model_validate(payload)
+                    )
+                    result = await draft(state)
+                    reviewed = await audit({**state, **result})
+                match = result["draft"]["matches"][0]
+                self.assertEqual((match["status"], match["facts"]), ("matched", ["F10"]))
+                self.assertEqual(match["sub_checks"][0]["fact_id"], "F10")
+                self.assertEqual(reviewed["issues"], [])
+                if source == "F7":
+                    self.assertEqual((match["proposal"], match["proposal_fact"]), ("", ""))
+                    emit.assert_any_call(
+                        "Python", "Правка исключена: нет подтверждающей исходной строки",
+                        требование=1, предложенный_факт="F7", подтверждённые_факты=["F10"],
+                    )
+                else:
+                    template = BytesIO()
+                    with ZipFile(template, "w") as archive:
+                        archive.writestr("[Content_Types].xml", "<Types/>")
+                        archive.writestr(
+                            DOCUMENT,
+                            f'<w:document xmlns:w="{WORD}"><w:body><w:p><w:r>'
+                            f'<w:t>{original}</w:t></w:r></w:p></w:body></w:document>',
+                        )
+                    edited, count = apply_edits(template.getvalue(), {**state, **result})
+                    self.assertEqual(count, 1)
+                    with ZipFile(BytesIO(edited)) as archive:
+                        self.assertIn(proposal, archive.read(DOCUMENT).decode())
 
     async def test_partial_match_cannot_add_unverified_technology_to_edit(self):
         state = {

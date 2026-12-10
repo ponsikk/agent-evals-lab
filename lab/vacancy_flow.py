@@ -618,7 +618,14 @@ def atomic_results(state, draft):
             proposal=item.proposal, proposal_fact=item.proposal_fact,
         )
         source = proposal_source(match.model_dump())
-        if source and (unverified := named_technologies(match.proposal) - named_technologies(evidence[source])):
+        if match.proposal.strip() and source is None:
+            trace.emit(
+                "Python", "Правка исключена: нет подтверждающей исходной строки",
+                требование=item.index, предложенный_факт=match.proposal_fact or None,
+                подтверждённые_факты=match.facts,
+            )
+            match = match.model_copy(update={"proposal": "", "proposal_fact": ""})
+        elif source and (unverified := named_technologies(match.proposal) - named_technologies(evidence[source])):
             trace.emit(
                 "Python", "Правка исключена: технология отсутствует в исходном факте",
                 требование=item.index, факт=source, технологии=sorted(unverified),
