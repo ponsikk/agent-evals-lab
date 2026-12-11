@@ -120,6 +120,75 @@ def test_mcp_batches_queries_in_one_session(monkeypatch):
     assert [len(call.args[1]["queries"]) for call in tool.await_args_list] == [20, 20, 5]
 
 
+def test_mcp_deadline_is_explicit_when_transport_wraps_cancellation(monkeypatch):
+    @asynccontextmanager
+    async def stdio(_):
+        try:
+            yield None, None
+        except asyncio.CancelledError:
+            raise ExceptionGroup("MCP stopped", [RuntimeError("transport closing")]) from None
+
+    @asynccontextmanager
+    async def client_session(*_):
+        yield SimpleNamespace(initialize=lambda: asyncio.Future())
+
+    async def probe():
+        async with vacancy_tools.evidence_session(timeout=0):
+            pytest.fail("Сессия не должна успеть инициализироваться")
+
+    monkeypatch.setattr(vacancy_tools, "stdio_client", stdio)
+    monkeypatch.setattr(vacancy_tools, "ClientSession", client_session)
+    with pytest.raises(TimeoutError, match="инициализация"):
+        asyncio.run(probe())
+
+
+@pytest.mark.parametrize("mode,failures,expected_attempts", [
+    ("hash", 1, 2),
+    ("hash", 2, 2),
+    ("hybrid", 1, 1),
+])
+def test_mcp_retries_only_within_hash_timeout_budget(monkeypatch, mode, failures, expected_attempts):
+    monkeypatch.setenv("VACANCY_SEARCH_MODE", mode)
+    calls = []
+    events = []
+
+    @asynccontextmanager
+    async def session(*, timeout):
+        async def call_tool(tool, payload):
+            calls.append((tool, payload))
+            if len(calls) <= failures:
+                raise vacancy_tools.MCPSessionTimeout("вызов инструмента", timeout)
+            return SimpleNamespace(isError=False, structuredContent={"paths": paths(["F1"])})
+        yield SimpleNamespace(call_tool=call_tool)
+
+    monkeypatch.setattr(vacancy_tools, "evidence_session", session)
+    monkeypatch.setattr(vacancy_tools.trace, "emit", lambda actor, message, **details: events.append(details))
+    if failures < expected_attempts:
+        assert asyncio.run(vacancy_tools.call_search("fixture", ["Python"])) == paths(["F1"])
+    else:
+        with pytest.raises(vacancy_tools.MCPSessionTimeout):
+            asyncio.run(vacancy_tools.call_search("fixture", ["Python"]))
+    assert calls == [
+        ("search_facts", {"snapshot_id": "fixture", "queries": ["Python"]})
+    ] * expected_attempts
+    assert [event["попытка"] for event in events] == list(range(1, failures + 1))
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("tool failure"), asyncio.CancelledError()])
+def test_mcp_does_not_repeat_regular_errors_or_cancelled_runs(monkeypatch, failure):
+    monkeypatch.setenv("VACANCY_SEARCH_MODE", "hash")
+    tool = AsyncMock(side_effect=failure)
+
+    @asynccontextmanager
+    async def session(**_):
+        yield SimpleNamespace(call_tool=tool)
+
+    monkeypatch.setattr(vacancy_tools, "evidence_session", session)
+    with pytest.raises(type(failure)):
+        asyncio.run(vacancy_tools.call_search("fixture", ["Python"]))
+    tool.assert_awaited_once()
+
+
 def test_rewrite_only_changes_uncovered_requirements(monkeypatch):
     async def ask(role, schema, instruction, payload):
         assert [item["index"] for item in payload["requirements"]] == [2]
