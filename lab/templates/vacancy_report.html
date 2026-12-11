@@ -2,8 +2,8 @@
 <a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
 <form method="post" action="/vacancies/{{ s.id }}/improvement" class="codex-task">
 <div class="actions">
-<a href="/vacancies/{{ s.id }}/improvement">Открыть промпт для Codex →</a>
-<button type="submit">Скачать задачу для Codex</button>
+<a href="/vacancies/{{ s.id }}/improvement">{{ 'Открыть промпт для Codex' if improvements else 'Открыть диагностику' }} →</a>
+<button type="submit">{{ 'Скачать задачу для Codex' if improvements else 'Скачать диагностику' }}</button>
 {% if has_activity %}<a href="/vacancies/activity/{{ s.id }}">Открыть подробный журнал проверки →</a>{% endif %}
 </div>
 <details>

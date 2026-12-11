@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .vacancy_requirements import (
-    API_DESIGN, API_DESIGN_ACTION, TECHNOLOGY, named_technologies,
+    API_DESIGN, API_DESIGN_ACTION, STACK_WORDS, TECHNOLOGY, named_technologies,
     normalize_requirement, technology_list,
 )
 
@@ -16,6 +16,37 @@ ALTERNATIVE_FOLLOWUP = re.compile(
     r"\b(?:или\s+(?:их\s+)?аналогами|or\s+(?:equivalents?|(?:equivalent|similar)\s+tools?))"
     r"(?P<join>\s*,?\s+(?:и|and)\s+)(?=\w)",
     re.IGNORECASE,
+)
+CLOUD_PROVIDER = re.compile(r"\b(?:AWS|Azure|GCP)\b", re.IGNORECASE)
+CLOUD_ALTERNATIVES = re.compile(
+    rf"{CLOUD_PROVIDER.pattern}(?:\s*,\s*{CLOUD_PROVIDER.pattern})*"
+    rf"\s*,?\s+(?:или|or)\s+{CLOUD_PROVIDER.pattern}",
+    re.IGNORECASE,
+)
+CLOUD_STACK_END = re.compile(
+    rf"\s*,?\s+\b(?:и|and)\s+(?P<choice>{CLOUD_ALTERNATIVES.pattern})[.!?]?\s*$",
+    re.IGNORECASE,
+)
+STACK_SKILL = re.compile(
+    rf"{TECHNOLOGY.pattern}|\b(?:реляционн\w*\s+баз\w*\s+данных|relational\s+databases?)\b",
+    re.IGNORECASE,
+)
+STACK_QUALIFIERS = STACK_WORDS | {"работа", "уверенная", "уверенное", "уверенные", "strong", "proficiency", "in"}
+CLOUD_EVIDENCE = {
+    "aws": re.compile(r"\b(?:AWS|Amazon Web Services)\b", re.IGNORECASE),
+    "azure": re.compile(r"\bAzure\b", re.IGNORECASE),
+    "gcp": re.compile(r"\b(?:GCP|Google Cloud(?: Platform)?)\b", re.IGNORECASE),
+}
+DATA_LAYER_DESIGN = re.compile(
+    r"\b(?:проектирова\w*|спроектирова\w*)\s+(?:\w+\s+){0,3}"
+    r"(?:сло[ийяеё]\w*|модел\w*|схем\w*)\s+(?:данных|бд|баз[аы] данных)\b"
+    r"|\bdesign(?:ed|ing)?\s+(?:(?:an?|the)\s+)?(?:data layers?|data models?|database schemas?)\b",
+    re.IGNORECASE,
+)
+BACKEND_TERM = re.compile(r"\b(?:back[- ]?end|б[эе]к[эе]нд)\w*\b", re.IGNORECASE)
+MOBILE_CONTEXT = re.compile(r"\b(?:мобильн\w*|mobile|android|ios)\b", re.IGNORECASE)
+SERVER_TERM = re.compile(
+    rf"{BACKEND_TERM.pattern}|\b(?:сервер\w*|server\w*|api)\b", re.IGNORECASE,
 )
 DURATION = re.compile(
     r"(?:от\s+|не менее\s+|минимум\s+|at least\s+)?\d+\s*\+?\s+(?:лет|год(?:а|ов)?|years?|месяц(?:а|ев)?|months?)\b",
@@ -58,8 +89,32 @@ class AtomicDraft(BaseModel):
     letter: str = Field(min_length=1)
 
 
+def split_cloud_stack(quote):
+    cloud = CLOUD_STACK_END.search(quote)
+    if cloud is None:
+        return None
+    required = quote[:cloud.start()]
+    if ALTERNATIVE.search(required) or CLOUD_PROVIDER.search(required):
+        return None
+    first, *rest = re.split(r"\s*,\s*|\s+(?:и|and)\s+", required.strip(), flags=re.IGNORECASE)
+    skill = STACK_SKILL.search(first)
+    if skill is None or skill.end() != len(first):
+        return None
+    if set(first[:skill.start()].casefold().split()) - STACK_QUALIFIERS:
+        return None
+    if any(not STACK_SKILL.fullmatch(item) for item in rest):
+        return None
+    skills = {normalize_requirement(item): item for item in (skill[0], *rest)}
+    if len(skills) < 2:
+        return None
+    return list(skills.values()), cloud["choice"]
+
+
 def planned_checks(quote, proposals):
     if ALTERNATIVE.search(quote):
+        if split := split_cloud_stack(quote):
+            skills, cloud = split
+            return [*skills, cloud]
         followup = ALTERNATIVE_FOLLOWUP.search(quote)
         if followup:
             return [quote[:followup.start("join")], quote[followup.end():]]
@@ -87,8 +142,10 @@ def planned_checks(quote, proposals):
             ):
                 checks.setdefault(normalize_requirement(match[0]), match[0])
 
-    # Drop the compound parent when separate checks are available.
-    if has_separate_checks:
+    if DATA_LAYER_DESIGN.search(quote):
+        # Keep the action and its purpose alongside individual tools.
+        checks.setdefault(parent, quote)
+    elif has_separate_checks:
         checks.pop(parent, None)
     return list(checks.values()) or [quote]
 
@@ -118,6 +175,7 @@ def normalize_checks(expected, reported, facts, criterion, language):
             by_check[key] = item
     resolved = []
     corrected = []
+    mobile_backend_rejections = []
     for check in expected:
         atom = by_check.get(normalize_requirement(check))
         if atom is None:
@@ -137,10 +195,35 @@ def normalize_checks(expected, reported, facts, criterion, language):
             if not evidence:
                 resolved.append(SubCheck(check=check, status="needs_clarification"))
                 continue
+            if BACKEND_TERM.search(check) and MOBILE_CONTEXT.search(criterion) and not SERVER_TERM.search(evidence):
+                reason = (
+                    "В указанном факте не описана серверная часть мобильного приложения."
+                    if language == "ru" else "The cited fact does not describe the server side of a mobile app."
+                )
+                resolved.append(SubCheck(check=check, status="needs_clarification", reason=reason))
+                mobile_backend_rejections.append(atom.fact_id)
+                continue
+            if CLOUD_ALTERNATIVES.fullmatch(check) and not any(
+                CLOUD_EVIDENCE[provider.casefold()].search(evidence)
+                for provider in CLOUD_PROVIDER.findall(check)
+            ):
+                reason = (
+                    "В указанном факте нет ни одного из перечисленных облаков."
+                    if language == "ru" else "The cited fact does not mention any of the listed clouds."
+                )
+                resolved.append(SubCheck(check=check, status="needs_clarification", reason=reason))
+                continue
             if technology_list(check) - named_technologies(evidence):
                 reason = (
                     "В указанном факте нет этой технологии."
                     if language == "ru" else "The cited fact does not mention this technology."
+                )
+                resolved.append(SubCheck(check=check, status="needs_clarification", reason=reason))
+                continue
+            if DATA_LAYER_DESIGN.search(check) and not DATA_LAYER_DESIGN.search(evidence):
+                reason = (
+                    "В указанном факте не описано проектирование слоя данных."
+                    if language == "ru" else "The cited fact does not describe data layer design."
                 )
                 resolved.append(SubCheck(check=check, status="needs_clarification", reason=reason))
                 continue
@@ -158,4 +241,4 @@ def normalize_checks(expected, reported, facts, criterion, language):
             "check": check,
             "fact_id": atom.fact_id if atom.status == "confirmed" else None,
         }))
-    return resolved, corrected
+    return resolved, corrected, mobile_backend_rejections

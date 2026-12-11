@@ -460,9 +460,12 @@ def improvement_context(key, feedback):
             raise HTTPException(409, "Промпт появится после завершения проверки.") from exc
         saved = None
 
+    events = load_run_events(key)
+    tasks = diagnose(saved, events) if saved is not None else []
     return {
         "key": key, "saved": saved, "feedback": feedback,
-        "prompt": build_prompt(key, saved, load_run_events(key), feedback),
+        "has_task": bool(tasks or feedback.strip() or saved is None),
+        "prompt": build_prompt(key, saved, events, feedback, tasks=tasks),
     }
 
 
@@ -483,10 +486,11 @@ def export_improvement(
     context = improvement_context(key, feedback)
     if action == "preview":
         return templates.TemplateResponse(request=request, name="vacancy_improvement.html", context=context)
+    filename = "codex-review.md" if context["has_task"] else "vacancy-diagnostics.md"
     return PlainTextResponse(
         context["prompt"],
         media_type="text/markdown",
-        headers={"Content-Disposition": 'attachment; filename="codex-review.md"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

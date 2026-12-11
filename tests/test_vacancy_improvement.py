@@ -120,6 +120,83 @@ class VacancyImprovement(unittest.TestCase):
         corrected["status"] = "missing"
         self.assertEqual(diagnose(report), [])
 
+    def test_mixed_stack_diagnosis_explains_missing_checks_without_review_findings(self):
+        quote = "Опыт работы с реляционными базами данных, Redis, Docker и AWS, Azure или GCP."
+        match = {
+            "index": 1, "status": "gap", "facts": [], "explanation": "",
+            "sub_checks": [{"check": quote, "status": "needs_clarification", "fact_id": None}],
+        }
+        report = {
+            "id": "mixed-stack", "title": "Учебная вакансия", "mode": "live", "language": "ru",
+            "issues": [], "criteria": [quote], "facts": {},
+            "draft": {"resume": "Учебный профиль", "letter": "Учебное письмо", "matches": [match]},
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {
+                "LAB_DB": str(Path(directory) / "reports.db"),
+                "ACTIVITY_DB": str(Path(directory) / "events.db"),
+            }),
+            TestClient(web.app) as client,
+        ):
+            vacancies.persist_report(report)
+            page = client.get("/vacancies/mixed-stack")
+            exported = client.post("/vacancies/mixed-stack/improvement")
+        for output in (page, exported):
+            self.assertEqual(output.status_code, 200)
+            self.assertIn("Требование 1 сохранено одним атомом", output.text)
+            self.assertIn("«реляционными базами данных», «Redis», «Docker»", output.text)
+            self.assertIn("«AWS, Azure или GCP» одним атомом", output.text)
+            self.assertIn("частичное совпадение", output.text)
+
+        match["sub_checks"] = [{"check": skill} for skill in ("Redis", "Docker", "AWS, Azure или GCP")]
+        self.assertEqual(diagnose(report), [])
+        for alternative in (
+            "Опыт работы с AWS, Azure или GCP.",
+            "Docker или Kubernetes и AWS или GCP.",
+            "Docker и AWS или GCP.",
+        ):
+            with self.subTest(alternative=alternative):
+                match["sub_checks"] = [{"check": alternative}]
+                self.assertEqual(diagnose({**report, "criteria": [alternative]}), [])
+
+    def test_clean_run_exports_diagnostics_until_an_observation_is_added(self):
+        report = {
+            "id": "clean-export", "title": "Учебная вакансия", "mode": "live", "language": "ru",
+            "review_history": [["В первом объяснении клиентскую разработку приняли за серверную."], []],
+            "issues": [], "criteria": ["Python"], "facts": {"F1": "Разработал тестовый сервис на Python."},
+            "draft": {"resume": "Учебный профиль", "letter": "Учебное письмо", "matches": [
+                {"index": 1, "status": "matched", "facts": ["F1"], "explanation": ""},
+            ]},
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {
+                "LAB_DB": str(Path(directory) / "reports.db"),
+                "ACTIVITY_DB": str(Path(directory) / "events.db"),
+            }),
+            TestClient(web.app) as client,
+        ):
+            vacancies.persist_report(report)
+            path = "/vacancies/clean-export/improvement"
+            report_page = client.get("/vacancies/clean-export")
+            preview = client.get(path)
+            diagnostics = client.post(path, data={"feedback": "   "})
+            task = client.post(path, data={"feedback": "Проверить оценку требования 1."})
+        self.assertIn("Скачать диагностику", report_page.text)
+        for output in (preview, diagnostics):
+            self.assertEqual(output.status_code, 200)
+            self.assertIn("Задача для Codex не сформирована", output.text)
+            self.assertIn("Требование 1: matched, факты: F1", output.text)
+            self.assertIn("Замечания до доработки", output.text)
+            self.assertIn("В первом объяснении клиентскую разработку приняли за серверную.", output.text)
+            self.assertIn("Открытых замечаний нет.", output.text)
+            self.assertNotIn("Доработай агента вакансий", output.text)
+        self.assertTrue(diagnostics.text.startswith("# Диагностика прогона"))
+        self.assertTrue(task.text.startswith("# Задача для Codex"))
+        self.assertIn("Доработай агента вакансий", task.text)
+        self.assertIn("Проверить оценку требования 1.", task.text)
+
     def test_failed_journal_has_a_prompt_without_a_saved_report(self):
         with (
             tempfile.TemporaryDirectory() as directory,

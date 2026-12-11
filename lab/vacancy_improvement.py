@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .vacancy_activity import RATE_LIMIT_SOURCES
+from .vacancy_atoms import split_cloud_stack
 from .vacancy_requirements import normalize_requirement
 from .vacancy_word import proposal_source
 
@@ -83,6 +84,33 @@ def review_failure(events):
     )
 
 
+def mixed_stack_diagnosis(criteria, matches):
+    observations = []
+    for index, quote in enumerate(criteria, 1):
+        atoms = matches.get(index, {}).get("sub_checks", [])
+        if len(atoms) != 1 or normalize_requirement(atoms[0]["check"]) != normalize_requirement(quote):
+            continue
+        split = split_cloud_stack(quote)
+        if split is None:
+            continue
+        skills, cloud = split
+        listed = ", ".join(f"«{skill}»" for skill in skills)
+        observations.append(
+            f"Требование {index} сохранено одним атомом. Отдельные проверки — {listed}. "
+            f"Оставить «{cloud}» одним атомом."
+        )
+    if observations:
+        return Recommendation(
+            "Извлечение требований · обязательные навыки объединены с выбором облака",
+            tuple(observations),
+            "В planned_checks отделить обязательную часть перед группой облачных альтернатив. "
+            "Для группы достаточно одного подтверждённого варианта.",
+            "На обезличенном профиле с подтверждёнными обязательными навыками и без подтверждения "
+            "облака отчёт показывает частичное совпадение и отдельный пробел по облаку.",
+        )
+    return None
+
+
 def diagnose(report, events=()):
     matches = {match["index"]: match for match in report["draft"]["matches"]}
     source_errors = []
@@ -138,6 +166,8 @@ def diagnose(report, events=()):
             )
 
     tasks = []
+    if task := mixed_stack_diagnosis(report.get("criteria", []), matches):
+        tasks.append(task)
     if report.get("review_failed"):
         tasks.append(review_failure(events))
     if unresolved_revision:
@@ -196,7 +226,11 @@ CODEX_INSTRUCTIONS = (
 )
 
 
-def build_prompt(key, report, events, feedback):
+def build_prompt(key, report, events, feedback, *, tasks=None):
+    feedback = feedback.strip()
+    if tasks is None:
+        tasks = diagnose(report, events) if report is not None else []
+    has_task = bool(tasks or feedback or report is None)
     calls = []
     failures = []
     input_tokens = output_tokens = 0
@@ -218,19 +252,15 @@ def build_prompt(key, report, events, feedback):
             failures.append(f"{failure} ({error})" if error else failure)
 
     title = report["title"] if report else "Журнал проверки вакансии"
-    lines = [
-        f"# Задача для Codex — {title}",
-        f"Прогон {key}.",
-        "",
-        "## Промпт для Codex",
-        "",
-        CODEX_INSTRUCTIONS,
-        "",
-        "## Наблюдение пользователя",
-        "",
-        feedback.strip() or "Пользователь не добавил наблюдение.",
-        "",
-    ]
+    heading = "Задача для Codex" if has_task else "Диагностика прогона"
+    lines = [f"# {heading} — {title}", f"Прогон {key}.", ""]
+    if has_task:
+        lines.extend([
+            "## Промпт для Codex", "", CODEX_INSTRUCTIONS, "",
+            "## Наблюдение пользователя", "", feedback or "Пользователь не добавил наблюдение.", "",
+        ])
+    else:
+        lines.extend(["Задача для Codex не сформирована.", ""])
     if report is None:
         lines.extend([
             "## Диагностика по журналу",
@@ -247,13 +277,20 @@ def build_prompt(key, report, events, feedback):
             f"## {TITLE}",
             "",
         ])
-        tasks = diagnose(report, events)
         if not tasks:
             lines.extend([NO_FINDINGS, ""])
         for task in tasks:
             lines.extend([
                 f"### {task.title}", "", *[f"- {item}" for item in task.observations], "",
                 task.change, "", "#### Регрессионная проверка", "", task.regression, "",
+            ])
+        initial_issues = list(dict.fromkeys(
+            issue for review in report.get("review_history", [])[:-1] for issue in review
+        ))
+        if initial_issues:
+            lines.extend([
+                "## Замечания до доработки", "",
+                *[f"- {issue}" for issue in initial_issues], "",
             ])
         lines.extend([
             "## Замечания ревью",

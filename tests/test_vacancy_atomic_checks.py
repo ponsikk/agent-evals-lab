@@ -69,6 +69,109 @@ class VacancyAtomicChecks(unittest.IsolatedAsyncioTestCase):
                     [("confirmed", "F1"), ("missing", None)],
                 )
 
+    async def test_android_fact_cannot_confirm_mobile_backend(self):
+        quote = "Опыт разработки бэкэнда для мобильных приложений"
+        state = {
+            "mode": "live", "language": "ru", "criteria": [quote],
+            "criterion_sub_checks": [[quote]], "ranked": [["F1", "F2"]],
+            "facts": {
+                "F1": "Разработал ядро Android-приложения на Kotlin и сохранял данные.",
+                "F2": "Реализовал серверный API для мобильного приложения.",
+            },
+        }
+        for fact_id, status in (("F1", "gap"), ("F2", "matched")):
+            with self.subTest(fact_id=fact_id):
+                payload = {
+                    "matches": [{"index": 1, "explanation": "Разработал бэкенд приложения.",
+                                 "sub_checks": [{"check": quote, "status": "confirmed", "fact_id": fact_id}]}],
+                    "resume": "Учебный профиль", "letter": "Учебное письмо",
+                }
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+                    result = await draft(state)
+                match = result["draft"]["matches"][0]
+                self.assertEqual(match["status"], status)
+                if status == "gap":
+                    self.assertEqual(match["facts"], [])
+                    self.assertEqual(match["explanation"], "")
+                    self.assertEqual(match["sub_checks"][0]["status"], "needs_clarification")
+
+    async def test_data_layer_design_keeps_context_beyond_sql_and_redis(self):
+        quote = "Проектирование слоёв данных на SQL и Redis для инвентаря и игровых рейтингов."
+        payload = {"language": "ru", "requirements": [{
+            "quote": quote, "priority": "required", "category": "responsibility",
+            "sub_checks": ["SQL", "Redis"],
+        }]}
+        state = {
+            "mode": "live", "text": quote, "language": "auto", "ranked": [["F1", "F2"]],
+            "facts": {
+                "F1": "Backend: PostgreSQL, Redis и Docker.",
+                "F2": "Спроектировал слои данных на PostgreSQL и Redis для инвентаря и игровых рейтингов.",
+            },
+        }
+        with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+            ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+            criteria = await extract(state)
+        for design_source, status, design_status in (
+            ("F1", "partial", "needs_clarification"),
+            ("F2", "matched", "confirmed"),
+        ):
+            with self.subTest(design_source=design_source):
+                response = {
+                    "matches": [{"index": 1, "explanation": "", "sub_checks": [
+                        {"check": "SQL", "status": "confirmed", "fact_id": "F1"},
+                        {"check": "Redis", "status": "confirmed", "fact_id": "F1"},
+                        {"check": quote, "status": "confirmed", "fact_id": design_source},
+                    ]}],
+                    "resume": "Учебный профиль", "letter": "Учебное письмо",
+                }
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(response)
+                    result = await draft({**state, **criteria})
+                match = result["draft"]["matches"][0]
+                self.assertEqual(match["status"], status)
+                self.assertEqual(criteria["criterion_sub_checks"], [["SQL", "Redis", quote]])
+                self.assertEqual(
+                    [check["status"] for check in match["sub_checks"]],
+                    ["confirmed", "confirmed", design_status],
+                )
+
+    async def test_mixed_cloud_stack_splits_and_checks_one_cloud_fact(self):
+        quote = "Уверенная работа с реляционными базами данных, Redis, Docker и AWS, Azure или GCP."
+        cloud = "AWS, Azure или GCP"
+        skills = ["реляционными базами данных", "Redis", "Docker"]
+        extraction = {"language": "ru", "requirements": [{
+            "quote": quote, "priority": "required", "category": "hard_skill", "sub_checks": [quote],
+        }]}
+        state = {
+            "mode": "live", "text": quote, "language": "auto", "ranked": [["F1", "F2"]],
+            "facts": {"F1": "Работал с PostgreSQL, Redis и Docker.", "F2": "Развернул приложение в Azure."},
+        }
+        with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+            ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(extraction)
+            criteria = await extract(state)
+        self.assertEqual(criteria["criterion_sub_checks"], [[*skills, cloud]])
+        for cloud_status, fact_id, expected, resolved in (
+            ("missing", None, "partial", "missing"),
+            ("confirmed", "F1", "partial", "needs_clarification"),
+            ("confirmed", "F2", "matched", "confirmed"),
+        ):
+            with self.subTest(fact_id=fact_id):
+                payload = {
+                    "matches": [{"index": 1, "explanation": "", "sub_checks": [
+                        *[{"check": skill, "status": "confirmed", "fact_id": "F1"} for skill in skills],
+                        {"check": cloud, "status": cloud_status, "fact_id": fact_id},
+                    ]}],
+                    "resume": "Учебный профиль", "letter": "Учебное письмо",
+                }
+                with patch("lab.vacancy_flow.ask", new_callable=AsyncMock) as ask:
+                    ask.side_effect = lambda role, schema, prompt, data: schema.model_validate(payload)
+                    result = await draft({**state, **criteria})
+                match = result["draft"]["matches"][0]
+                self.assertEqual(match["status"], expected)
+                self.assertEqual([a["status"] for a in match["sub_checks"]], ["confirmed"] * 3 + [resolved])
+                self.assertEqual(match["facts"], ["F1", "F2"] if expected == "matched" else ["F1"])
+
     async def test_extract_restores_the_required_stack_from_a_truncated_quote(self):
         payload = {"language": "ru", "requirements": [{
             "quote": "Опыт с Docker, Kubernetes", "priority": "required", "category": "hard_skill",

@@ -233,7 +233,7 @@ class VacancyLinks(unittest.TestCase):
             report = c.get(f"/vacancies/{key}").text
             self.assertIn("Открыть подробный журнал проверки", report)
             self.assertLess(
-                report.index('<button type="submit">Скачать задачу для Codex</button>'),
+                report.index('<button type="submit">Скачать диагностику</button>'),
                 report.index("<details"),
             )
             self.assertIn("Добавить наблюдение для Codex", report)

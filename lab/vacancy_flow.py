@@ -47,6 +47,7 @@ MODEL_ERRORS = (APIConnectionError, APIStatusError, ValidationError, OutputParse
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
     "Название инструмента само по себе не подтверждает способ его применения. "
+    "Если часть требования допускает варианты через «или», для неё достаточно одного подтверждённого варианта. "
     "Поиск по документам и Qdrant не подтверждают семантический поиск, эмбеддинги, "
     "подготовку данных или маршрутизацию запросов. Промышленный контекст не подтверждает "
     "масштаб, готовность системы или эксплуатационную ответственность. "
@@ -596,8 +597,9 @@ def atomic_results(state, draft):
     for item in draft.matches:
         index = item.index - 1
         corrected = []
+        mobile_backend_rejections = []
         if 0 <= index < len(state["criteria"]):
-            checks, corrected = normalize_checks(
+            checks, corrected, mobile_backend_rejections = normalize_checks(
                 state["criterion_sub_checks"][index], item.sub_checks, evidence,
                 state["criteria"][index], state["language"],
             )
@@ -608,13 +610,18 @@ def atomic_results(state, draft):
                 "Python", "Применение технологии подтверждено исходной формулировкой",
                 требование=item.index, атомы=[atom.model_dump() for atom in corrected],
             )
+        if mobile_backend_rejections:
+            trace.emit(
+                "Python", "Факт не подтверждает серверную часть мобильного приложения",
+                требование=item.index, факты=mobile_backend_rejections,
+            )
         confirmed = [check.fact_id for check in checks if check.status == "confirmed"]
         status = "gap"
         if confirmed:
             status = "matched" if len(confirmed) == len(checks) else "partial"
         match = Match(
             index=item.index, status=status, facts=list(dict.fromkeys(confirmed)),
-            explanation="" if corrected else item.explanation, sub_checks=checks,
+            explanation="" if corrected or mobile_backend_rejections else item.explanation, sub_checks=checks,
             proposal=item.proposal, proposal_fact=item.proposal_fact,
         )
         source = proposal_source(match.model_dump())
