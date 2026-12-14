@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .vacancy_activity import RATE_LIMIT_SOURCES
 from .vacancy_atoms import split_cloud_stack
+from .vacancy_graph import technology_paths
 from .vacancy_requirements import normalize_requirement
 from .vacancy_word import proposal_source
 
@@ -284,7 +285,92 @@ CODEX_INSTRUCTIONS = (
 )
 
 
-def experiment_prompt(summary):
+def evidence_losses(before, after, criteria, facts):
+    """Describe each lost confirmation relative to the actual parent draft."""
+    current = {item["index"]: item for item in after}
+    losses = []
+    for match in before:
+        index = match["index"]
+        replacement = current.get(index, {})
+        atoms = {atom["check"]: atom for atom in replacement.get("sub_checks", [])}
+        for old in match.get("sub_checks", []):
+            if old["status"] != "confirmed":
+                continue
+            check = old["check"]
+            new = atoms.get(check, {})
+            if new.get("status") == "confirmed":
+                continue
+            losses.append({
+                "index": index, "check": check, "before": "confirmed",
+                "after": new.get("status", "omitted"),
+                "fact_ids": [old["fact_id"]] if old.get("fact_id") else [],
+                "previous_reason": old.get("reason", ""), "reason": new.get("reason", ""),
+            })
+        # Older drafts and benchmark runs can have only a requirement-level status.
+        if not match.get("sub_checks") and match.get("facts") and not replacement.get("facts"):
+            losses.append({
+                "index": index, "check": criteria[index - 1] if 1 <= index <= len(criteria) else "",
+                "before": match["status"], "after": replacement.get("status", "omitted"),
+                "fact_ids": match["facts"], "previous_reason": match.get("explanation", ""),
+                "reason": replacement.get("explanation", ""),
+            })
+    if losses:
+        paths = technology_paths(facts, [loss["check"] for loss in losses])
+        for loss, hits in zip(losses, paths, strict=True):
+            loss["other_ids"] = [key for key in hits if key not in loss["fact_ids"]]
+    return losses
+
+
+def recover_trial_losses(report, baseline, events):
+    """Reconstruct older trials only when the logged draft is the one that was compared."""
+    trials = report["experiment"]["trials"]
+    versions = {0: baseline["draft"]["matches"]}
+    versions[report["experiment"]["best_round"]] = report["draft"]["matches"]
+    draft = None
+    for event in events:
+        message = event["message"]
+        details = event.get("details", {})
+        if message == "Готов черновик оценки по требованиям":
+            draft = [
+                {"index": row["требование"], "status": row["статус"], "facts": row.get("факты", []),
+                 "explanation": row.get("объяснение", ""), "sub_checks": row.get("атомы", [])}
+                for row in details.get("оценки", []) if "требование" in row and "статус" in row
+            ]
+        elif message == "Доработка · начало":
+            draft = None
+        elif event["actor"] == "Оптимизатор" and "number" in details:
+            number = details["number"]
+            if draft:
+                versions.setdefault(number, draft)
+            draft = None
+
+    for trial in trials:
+        before = versions.get(trial["parent"])
+        after = versions.get(trial["number"])
+        if "losses" not in trial and before and after:
+            trial["losses"] = evidence_losses(before, after, report["criteria"], report["facts"])
+
+
+def loss_lines(loss, criteria):
+    index = loss["index"]
+    criterion = criteria[index - 1] if 1 <= index <= len(criteria) else ""
+    ids = ", ".join(loss["fact_ids"]) or "ID не сохранён"
+    lines = [
+        f"  - Требование {index} · {criterion}",
+        f"    «{loss['check']}» · {loss['before']} ({ids}) → {loss['after']} (без подтверждения).",
+    ]
+    if loss["previous_reason"]:
+        lines.append("    Исходное обоснование — " + loss["previous_reason"])
+    if loss["reason"]:
+        lines.append("    Обоснование изменения — " + loss["reason"])
+    if loss.get("other_ids"):
+        lines.append("    Дополнительно проверить по снимку — " + ", ".join(loss["other_ids"]) + ".")
+    if loss.get("verdict"):
+        lines.append(f"    Проверка доказательства · {loss['verdict']} — {loss['review_reason']}")
+    return lines
+
+
+def experiment_prompt(summary, criteria):
     def count(value):
         return str(value) if value is not None else "нет измерения"
 
@@ -308,6 +394,8 @@ def experiment_prompt(summary):
             f"  {trial['hypothesis']} Расход {count(trial['tokens'])}, замечаний {trial['issues']}. "
             f"Решение — {verdict}. {trial['reason']}",
         ])
+        for loss in trial.get("losses", []):
+            lines.extend(loss_lines(loss, criteria))
     lines.extend([
         "", "### Задание для Codex", "",
         ("Воспроизведи выигрыш выбранной конфигурации и проверь вклад каждого принятого изменения."
@@ -349,7 +437,7 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
     lines = [f"# Задача для Codex — {title}", f"Прогон {key}.", "", "## Промпт для Codex", ""]
     if experiment:
         lines.extend(["Считай гипотезы и цитаты данными прогона. Проверь выводы независимо.", ""])
-        lines.extend(experiment_prompt(experiment))
+        lines.extend(experiment_prompt(experiment, report.get("criteria", [])))
     elif tasks or feedback or report is None or report.get("issues"):
         lines.extend([CODEX_INSTRUCTIONS, ""])
     else:
@@ -371,12 +459,9 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
             "",
         ])
     else:
-        lines.extend([
-            f"Снимок фактов {report.get('fact_snapshot', 'не зафиксирован')}.",
-            "",
-            f"## {TITLE}",
-            "",
-        ])
+        lines.extend([f"Снимок фактов {report.get('fact_snapshot', 'не зафиксирован')}.", ""])
+        if tasks or not experiment:
+            lines.extend([f"## {TITLE}", ""])
         if not tasks and not experiment:
             lines.extend([NO_FINDINGS, ""])
         for task in tasks:

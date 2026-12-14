@@ -69,6 +69,21 @@ def test_hybrid_index_and_rrf_reranking(hybrid, monkeypatch):
     assert dense.embed.call_count == sparse.embed.call_count == 1
 
 
+def test_bilingual_evidence_survives_reranking_and_respects_scope(hybrid):
+    facts = {f"F{i}": "Разработал сервис" for i in range(22)}
+    facts["F16"] = "Проведение код-ревью"
+    facts["F19"] = "Ревью кода в учебном проекте"
+    contexts = {key: "production" for key in facts}
+    contexts["F19"] = "learning"
+    paths = retrieval.rank_evidence(
+        facts, ["Do code reviews"], settings=retrieval.SearchSettings(mode="hybrid"),
+        experience="production", experience_by_fact=contexts,
+    )
+    assert "F16" in paths[0].fused
+    assert "F19" not in paths[0].fused
+    assert len(paths[0].fused) <= retrieval.EVIDENCE_LIMIT
+
+
 def test_mcp_hybrid_filters_snapshot_and_experience(hybrid, monkeypatch):
     monkeypatch.setenv("VACANCY_SEARCH_MODE", "hybrid")
     query = "Kafka"

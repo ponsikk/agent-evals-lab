@@ -16,7 +16,7 @@ from openai import APIConnectionError
 from lab import activity, vacancies, web
 from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
 from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
-from lab.vacancy_experiment import CHANGES, Comparison, Proposal, regression
+from lab.vacancy_experiment import CHANGES, Comparison, EvidenceReview, Proposal, regression
 from lab.vacancy_review import Audit
 
 
@@ -251,6 +251,108 @@ class VacancyExperiment(unittest.TestCase):
         self.assertEqual(repeat.headers["location"], "/vacancies/" + key)
         self.assertEqual(self.invoke.await_count, 10)
         self.assertEqual(vacancies.get("old")["experiment"], summary)
+
+    def test_correcting_an_assumption_counts_as_improvement(self):
+        original = {
+            **self.base, "id": "implicit",
+            "criteria": ["Do code reviews and debugging"],
+            "criterion_sub_checks": [["Do code reviews", "debugging"]],
+            "facts": {"F1": "Руководил разработкой", "F7": "Разработал чат", "F16": "Проведение код-ревью"},
+            "ranked": [["F1", "F7"]],
+            "draft": {"matches": [{
+                "index": 1, "status": "matched", "facts": ["F1", "F7"], "explanation": "",
+                "sub_checks": [
+                    {"check": "Do code reviews", "status": "confirmed", "fact_id": "F1"},
+                    {"check": "debugging", "status": "confirmed", "fact_id": "F7",
+                     "reason": "Отладка подразумевается при разработке."},
+                ],
+            }], "resume": "Создал чат", "letter": "Опыт разработки"},
+        }
+        vacancies.persist_report(original)
+        self.search.return_value = [{"vector": [], "graph": {"F16": ["Code review"]}, "fused": ["F16"]}] * 2
+        self.invoke.side_effect = [
+            reply(Proposal(choice="direct_proof", reason="Исключить допущения")),
+            reply(RetrievalGrades(grades=[CriterionGrade(index=1, relevant_fact_ids=["F16"], sufficient=True)])),
+            reply(AtomicDraft(matches=[AtomicMatch(index=1, explanation="Есть ревью", sub_checks=[
+                SubCheck(check="Do code reviews", status="confirmed", fact_id="F16"),
+                SubCheck(check="debugging", status="needs_clarification", reason="Отладка явно не указана."),
+            ])], resume="Проводил ревью", letter="Опыт ревью")),
+            reply(Audit(issues=[])),
+            reply(Comparison(
+                grounded=True, preserves_evidence=True, usefulness="same", reason="Снято допущение",
+                evidence_reviews=[EvidenceReview(
+                    change_id=1, verdict="unsupported", reason="F7 описывает разработку, отладка не доказана."
+                )],
+            )),
+        ]
+        response = self.client.post("/vacancies/implicit/experiment", data={"trials": 1}, follow_redirects=False)
+        key = response.headers["location"].split("/")[-1]
+        result = vacancies.get(key)
+        self.assertEqual(result["experiment"]["best_round"], 1, result["experiment"])
+        self.assertEqual(result["draft"]["matches"][0]["facts"], ["F16"])
+        payload = json.loads(self.invoke.await_args_list[-1].args[0][1][1])
+        self.assertEqual(payload["disputed"][0]["prior_ids"], ["F7"])
+        self.assertIn("F7", payload["facts"])
+        prompt = self.client.post(f"/vacancies/{key}/improvement").text
+        self.assertIn("Требование 1 · Do code reviews and debugging", prompt)
+        self.assertIn("«debugging» · confirmed (F7) → needs_clarification", prompt)
+        self.assertIn("Отладка явно не указана", prompt)
+        self.assertIn("отладка не доказана", prompt)
+
+    def test_supported_uncertain_and_unreviewed_losses_are_blocked(self):
+        for verdict in ("supported", "uncertain", None):
+            with self.subTest(verdict=verdict):
+                responses = attempt("role", "better")
+                check = responses[2]["parsed"].matches[0].sub_checks[0]
+                check.status = "needs_clarification"
+                check.fact_id = None
+                if verdict:
+                    responses[-1]["parsed"].evidence_reviews = [
+                        EvidenceReview(change_id=1, verdict=verdict, reason="Проверка F1")
+                    ]
+                self.invoke.side_effect = responses
+                result = self.series(trials=1)
+                self.assertEqual(result["experiment"]["best_round"], 0)
+                self.assertEqual(len(result["experiment"]["trials"]), 1)
+                self.assertEqual(result["draft"], self.base["draft"])
+
+    def test_old_report_reconstructs_loss_and_alternative_fact_from_log(self):
+        saved = {
+            **self.base, "id": "legacy", "criteria": ["Do code reviews"],
+            "facts": {"F1": "Руководил командой", "F16": "Проведение код-ревью"},
+            "draft": {"resume": "Опыт", "letter": "Письмо", "matches": [{
+                "index": 1, "status": "matched", "facts": ["F1"], "explanation": "",
+                "sub_checks": [{"check": "Do code reviews", "status": "confirmed", "fact_id": "F1"}],
+            }]},
+            "experiment": {
+                "limit": 10, "used": 123, "budget": 500, "incomplete": False,
+                "best_round": 0, "best_tokens": 100, "baseline_tokens": 100,
+                "writer": "test", "reviewer": "test", "baseline_issues": 0,
+                "diagnostics": [], "changes": [], "stop": "Завершено",
+                "trials": [{
+                    "number": 1, "parent": 0, "choice": "gaps", "label": "Пробелы",
+                    "hypothesis": "Перепроверка", "tokens": 90, "issues": 0, "accepted": False,
+                    "reason": "Потеряно подтверждение части требования.",
+                }],
+            },
+        }
+        vacancies.persist_report(saved)
+        activity.begin("legacy", "Серия", kind="vacancy")
+        activity.emit("legacy", "Автор", "Готов черновик оценки по требованиям", details={
+            "оценки": [{"требование": 1, "статус": "gap", "факты": [], "атомы": [
+                {"check": "Do code reviews", "status": "needs_clarification", "reason": "Нет прямой ссылки."},
+            ]}],
+        })
+        activity.emit("legacy", "Оптимизатор", "Попытка 1 · отклонено", details={"number": 1})
+        activity.emit("legacy", "Оптимизатор", "Готово", "done")
+        path = "/vacancies/legacy"
+        self.assertIn("Также проверить F16", self.client.get(path).text)
+        for response in (self.client.get(path + "/improvement"), self.client.post(path + "/improvement")):
+            self.assertIn("confirmed (F1) → needs_clarification", response.text)
+            self.assertIn("Нет прямой ссылки", response.text)
+            self.assertIn("проверить по снимку — F16", response.text)
+            self.assertNotIn("Руководил командой", response.text)
+        self.assertEqual(vacancies.get("legacy")["experiment"], saved["experiment"])
 
     def test_no_evidence_loss(self):
         empty = {**self.base, "draft": {"matches": [{"index": 1, "status": "gap", "facts": []}]}}

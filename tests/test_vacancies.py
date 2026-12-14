@@ -41,6 +41,20 @@ class JobEvidence(unittest.TestCase):
         self.assertEqual(paths[1]["graph"], {})
         self.assertEqual(paths[2]["graph"], {"F3": ["Kubernetes"]})
 
+    def test_bilingual_practices_are_retrieval_candidates(self):
+        facts = {
+            "F1": "Руководил разработкой.",
+            "F7": "Разработал чат с агентом.",
+            "F16": "Проведение код‑ревью.",
+            "F18": "Debugged production services.",
+            "F19": "Написание тестов.",
+        }
+        queries = ["Do code reviews", "отладка", "Write tests", "Agile ceremonies", "product reviews"]
+        paths = evidence_paths(facts, queries, [[] for _ in queries])
+        self.assertEqual([p["fused"] for p in paths], [["F16"], ["F18"], ["F19"], [], []])
+        self.assertEqual(entities("Ревью кода"), entities("CODE REVIEW"))
+        self.assertEqual(entities("Unit testing"), entities("Модульное тестирование"))
+
     def test_graph_finds_adjacent_agent_experience_across_languages(self):
         facts = {"F1": "Разработал поиск по документам", "F2": "В учебном проекте использовал A2A"}
         path = evidence_paths(facts, ["operated multi-agent workflows in production"], [[]])[0]

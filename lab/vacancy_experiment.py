@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from . import vacancy_activity as trace, vacancy_evals, vacancy_flow as flow
 from .observability import invoke_graph
-from .vacancy_improvement import diagnose
+from .vacancy_improvement import diagnose, evidence_losses
 
 MAX_TRIALS = 10
 DEFAULT_BUDGET = 350_000
@@ -32,10 +32,17 @@ class Proposal(BaseModel):
     reason: str = Field(min_length=1, max_length=350)
 
 
+class EvidenceReview(BaseModel):
+    change_id: int = Field(ge=1)
+    verdict: Literal["supported", "unsupported", "uncertain"]
+    reason: str = Field(min_length=1, max_length=300)
+
+
 class Comparison(BaseModel):
     grounded: bool
     preserves_evidence: bool
     usefulness: Literal["better", "same", "worse"]
+    evidence_reviews: list[EvidenceReview] = Field(default_factory=list)
     reason: str = Field(min_length=1, max_length=350)
 
 
@@ -84,23 +91,18 @@ def can_resume(report):
     )
 
 
-def confirmed(report):
-    return {
-        (match["index"], atom["check"])
-        for match in report["draft"]["matches"]
-        for atom in match.get("sub_checks", []) if atom["status"] == "confirmed"
-    }
-
-
 def regression(best, candidate):
     if candidate.get("review_failed") or candidate["issues"]:
         return "Ревью не пройдено."
-    if not best["issues"]:
-        if confirmed(best) - confirmed(candidate):
-            return "Потеряно подтверждение части требования."
-        linked = {match["index"] for match in candidate["draft"]["matches"] if match["facts"]}
-        if any(m["facts"] and m["index"] not in linked for m in best["draft"]["matches"]):
-            return "Требование потеряло доказательства."
+    current = {m["index"]: m for m in candidate["draft"]["matches"]}
+    for previous in best["draft"]["matches"]:
+        index = previous["index"]
+        if index not in current:
+            return f"Пропущено требование {index}."
+        checks = {atom["check"] for atom in current[index].get("sub_checks", [])}
+        for atom in previous.get("sub_checks", []):
+            if atom["check"] not in checks:
+                return f"Требование {index} · пропущена проверка «{atom['check']}»."
     if best.get("eval_result"):
         for before, after in zip(best["eval_result"]["rows"], candidate["eval_result"]["rows"], strict=True):
             if before["passed"] and not after["passed"]:
@@ -108,25 +110,61 @@ def regression(best, candidate):
     return None
 
 
-async def compare(best, candidate, before, after):
+def assess_losses(losses, reviews):
+    by_id = {item.change_id: item for item in reviews}
+    if len(reviews) != len(losses) or set(by_id) != set(range(1, len(losses) + 1)):
+        return "Нет однозначного вердикта для каждого снятого подтверждения."
+    blockers = []
+    for number, loss in enumerate(losses, 1):
+        review = by_id[number]
+        loss.update(verdict=review.verdict, review_reason=review.reason)
+        if review.verdict != "unsupported":
+            blockers.append(f"№{loss['index']} «{loss['check']}» — {review.reason}")
+    if blockers:
+        return "Потеря доказательств или сомнение. " + " ".join(blockers)
+    return None
+
+
+async def compare(best, candidate, before, after, *, losses):
     blocker = regression(best, candidate)
     if blocker:
         return False, blocker
+    evidence = flow.available_evidence(best) | flow.available_evidence(candidate)
+    disputed = []
+    for number, loss in enumerate(losses, 1):
+        ids = loss["fact_ids"] + loss["other_ids"]
+        if not loss["fact_ids"] or any(key not in best["facts"] for key in ids):
+            return False, "Не удалось проверить исходные доказательства."
+        evidence.update({key: best["facts"][key] for key in ids})
+        disputed.append({
+            "change_id": number, "index": loss["index"], "check": loss["check"],
+            "prior_ids": loss["fact_ids"], "other_ids": loss["other_ids"],
+        })
     judgment = await flow.ask(
         "REVIEWER", Comparison,
         "Независимо сравни два отклика с требованиями и фактами. Для candidate оцени grounded "
         "(все утверждения подтверждены в нужной роли и периоде), preserves_evidence "
         "(сохранены полезные подтверждённые сведения из current) и usefulness относительно current "
         "(better, same или worse). Учитывай точность оценок, практическую пользу правок и письма. "
-        "Удаление выдуманного опыта допустимо. Длину саму по себе не оценивай. Объясни кратко по-русски.",
+        "Удаление выдуманного опыта допустимо. Длину саму по себе не оценивай. Объясни кратко по-русски."
+        + (" Для каждого спорного подтверждения из disputed верни один evidence_reviews с его change_id. "
+           "Проверь само действие по цитатам prior_ids, other_ids и остальным фактам. "
+           "supported — найдено прямое подтверждение хотя бы одним фактом, unsupported — прежний вывод "
+           "был домыслом и прямых доказательств нет, uncertain — есть сомнение. Обоснуй со ссылкой на ID. "
+           "Руководство само по себе не доказывает код-ревью, разработка сама по себе не доказывает отладку."
+           if disputed else ""),
         {
             "criteria": best["criteria"], "priorities": best.get("priorities", []),
-            "facts": flow.available_evidence(best) | flow.available_evidence(candidate),
+            "facts": evidence, "disputed": disputed,
             "current": best["draft"], "candidate": candidate["draft"],
         },
     )
+    if losses and (blocker := assess_losses(losses, judgment.evidence_reviews)):
+        return False, blocker
     if not judgment.grounded or not judgment.preserves_evidence or judgment.usefulness == "worse":
         return False, "Риск потери качества. " + judgment.reason
+    if losses:
+        return True, "Исправлено необоснованное подтверждение. " + judgment.reason
     if best["issues"] or (judgment.usefulness == "better" and candidate["draft"] != best["draft"]):
         return True, "Улучшено качество. " + judgment.reason
     if best.get("eval_result") and candidate["eval_result"]["passed"] > best["eval_result"]["passed"]:
@@ -147,7 +185,10 @@ async def propose(best, summary, available):
             "available": available, "current": summary["changes"],
             "tokens": summary["best_tokens"], "search_rounds": best.get("search_attempts"),
             "issues": best["issues"][:5], "diagnostics": summary["diagnostics"],
-            "history": summary["trials"],
+            "history": [
+                {key: value for key, value in trial.items() if key != "losses"}
+                for trial in summary["trials"]
+            ],
         },
     )
 
@@ -206,13 +247,16 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             tokens = budget.used - started if budget.lost_requests == lost_before else None
             if original.get("eval_result"):
                 state["eval_result"] = vacancy_evals.grade(state["draft"]["matches"])
-            accepted, reason = await compare(best, state, summary["best_tokens"], tokens)
+            losses = evidence_losses(
+                best["draft"]["matches"], state["draft"]["matches"], original["criteria"], original["facts"],
+            )
+            accepted, reason = await compare(best, state, summary["best_tokens"], tokens, losses=losses)
             if budget.incomplete:
                 budget.check()
             trial = {
                 "number": number, "choice": proposal.choice, "label": label, "hypothesis": proposal.reason,
                 "tokens": tokens, "issues": len(state["issues"]), "accepted": accepted,
-                "reason": reason, "parent": summary["best_round"],
+                "reason": reason, "parent": summary["best_round"], "losses": losses,
             }
             summary["trials"].append(trial)
             if accepted:

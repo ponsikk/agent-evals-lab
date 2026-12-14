@@ -16,7 +16,9 @@ from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_experi
 from .models import ready
 from .observability import invoke_graph
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, invalid_evidence_matches, workflow
-from .vacancy_improvement import NO_FINDINGS, TITLE as IMPROVEMENT_TITLE, build_prompt, diagnose
+from .vacancy_improvement import (
+    NO_FINDINGS, TITLE as IMPROVEMENT_TITLE, build_prompt, diagnose, recover_trial_losses,
+)
 from .vacancy_links import read_vacancy_link
 from .vacancy_sources import rvc_link, rvc_search, telegram_message
 from .vacancy_word import LIMIT, apply_edits, open_document
@@ -401,6 +403,31 @@ def load_run_events(key):
     return events
 
 
+def needs_trial_history(report):
+    series = report.get("experiment")
+    return series and any("losses" not in trial for trial in series["trials"])
+
+
+def restore_trial_history(report, events):
+    # Only enrich the displayed copy. Preserve historical decisions and token counts.
+    if not needs_trial_history(report):
+        return
+    baseline = report
+    if report["experiment"]["best_round"]:
+        parent = report.get("previous_report")
+        if not parent or not report_exists(parent):
+            return
+        baseline = get(parent)
+    history = list(events)
+    previous = report["experiment"].get("resumed_from")
+    seen = {report["id"]}
+    while previous and previous not in seen and report_exists(previous):
+        seen.add(previous)
+        history[:0] = load_run_events(previous)
+        previous = get(previous).get("experiment", {}).get("resumed_from")
+    recover_trial_losses(report, baseline, history)
+
+
 def continuation(key):
     with closing(storage.connect()) as db:
         row = db.execute(
@@ -415,7 +442,8 @@ def report(request: Request, key: str):
     saved = get(key)
     resumable = vacancy_experiment.can_resume(saved)
     needs_events = saved.get("review_failed") or saved.get("search_attempts", 0) >= 2
-    events = load_run_events(key) if needs_events else ()
+    events = load_run_events(key) if needs_events or needs_trial_history(saved) else ()
+    restore_trial_history(saved, events)
     return templates.TemplateResponse(
         request=request, name="vacancy_report.html",
         context={
@@ -564,6 +592,8 @@ def improvement_context(key, feedback):
         saved = None
 
     events = load_run_events(key)
+    if saved is not None:
+        restore_trial_history(saved, events)
     tasks = diagnose(saved, events) if saved is not None else []
     return {
         "key": key, "saved": saved, "feedback": feedback,

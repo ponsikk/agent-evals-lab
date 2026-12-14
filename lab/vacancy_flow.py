@@ -23,7 +23,7 @@ from .vacancy_agentic_search import (
     merge_paths, split_query,
 )
 from .vacancy_atoms import AtomicDraft, SubCheck, normalize_checks, planned_checks
-from .vacancy_graph import entities
+from .vacancy_graph import PRACTICES, entities
 from .vacancy_requirements import (
     API_DESIGN, API_DESIGN_ACTION, CONTEXT_CATEGORIES, Category, Priority, Requirement,
     classify_requirements, explicit_preferred_experience, explicit_required_clauses,
@@ -48,6 +48,9 @@ CONNECTION_RETRY_DELAYS = (2, 5)
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
     "Название инструмента само по себе не подтверждает способ его применения. "
+    "Проверяй действия по прямым свидетельствам на обоих языках. Руководство разработкой "
+    "не доказывает проведение код-ревью, а реализация системы не доказывает отладку. "
+    "Для code reviews ищи явное проведение ревью кода, для debugging — отладку. "
     "Если часть требования допускает варианты через «или», для неё достаточно одного подтверждённого варианта. "
     "Поиск по документам и Qdrant не подтверждают семантический поиск, эмбеддинги, "
     "подготовку данных или маршрутизацию запросов. Промышленный контекст не подтверждает "
@@ -282,7 +285,7 @@ async def structured_reply(role, schema, messages):
 
 def preserve_explicit_skills(text, selected):
     def known_skills(quote):
-        return named_technologies(quote) | {entity.casefold() for entity in entities(quote)}
+        return named_technologies(quote) | {entity.casefold() for entity in entities(quote) if entity not in PRACTICES}
 
     found = {
         entity for quote, item in selected.items()

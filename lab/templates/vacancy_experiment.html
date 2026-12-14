@@ -26,7 +26,19 @@
 {% for trial in series.trials %}
 <tr><td>{{ trial.number }}</td><td>{{ trial.label }}<small>{{ trial.hypothesis }}</small></td>
 <td>{{ trial.tokens if trial.tokens is not none else 'нет данных' }}</td><td>{{ trial.issues }}</td>
-<td><strong{% if trial.accepted %} class="good"{% endif %}>{{ 'Принято' if trial.accepted else 'Отклонено' }}</strong><small>{{ trial.reason }}</small></td></tr>
+<td><strong{% if trial.accepted %} class="good"{% endif %}>{{ 'Принято' if trial.accepted else 'Отклонено' }}</strong><small>{{ trial.reason }}</small>
+{% if trial.losses %}
+<details>
+<summary>Снятые подтверждения · {{ trial.losses|length }}</summary>
+{% for loss in trial.losses %}
+<p>№{{ loss.index }} · {{ loss.check }} · {{ loss.fact_ids|join(', ') }} → {{ loss.after }}
+{% if loss.reason %}<small>{{ loss.reason }}</small>{% endif %}
+{% if loss.other_ids %}<small>Также проверить {{ loss.other_ids|join(', ') }}</small>{% endif %}
+{% if loss.review_reason %}<small>Проверка · {{ loss.review_reason }}</small>{% endif %}</p>
+{% endfor %}
+</details>
+{% endif %}
+</td></tr>
 {% endfor %}
 </tbody>
 </table>

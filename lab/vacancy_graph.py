@@ -3,7 +3,46 @@
 import re
 from collections import defaultdict
 
+# Search synonyms only. A mention is a retrieval candidate, not proof of experience.
+PRACTICES = {
+    "Code review": (
+        "code review", "code reviews", "code-review", "code-reviews", "review code", "reviewing code",
+        "код-ревью", "код ревью", "кодревью", "ревью кода", "ревьюить код", "проверка кода",
+    ),
+    "Debugging": (
+        "debugging", "debug", "debugged", "debugger", "отладка", "отладку", "отладкой",
+        "отладки", "отлаживал", "отлаживала", "дебаг", "дебаггинг",
+    ),
+    "Agile ceremonies": (
+        "agile ceremonies", "scrum ceremonies", "agile-церемонии", "agile-церемониях",
+        "церемонии agile", "церемониях agile", "scrum-церемонии", "церемонии scrum",
+    ),
+    "Writing tests": (
+        "write tests", "writing tests", "wrote tests", "написание тестов", "писал тесты",
+        "писала тесты", "пишу тесты", "разработка тестов",
+    ),
+    "Unit testing": (
+        "unit tests", "unit testing", "unit test", "unit-тесты", "юнит-тесты",
+        "модульные тесты", "модульное тестирование", "модульных тестов",
+    ),
+    "System design": (
+        "system design", "systems design", "designing systems", "проектирование систем",
+        "проектировал системы", "проектировала системы", "системный дизайн",
+    ),
+    "Mentoring": (
+        "mentor", "mentored", "mentoring", "mentorship", "наставничество", "наставником",
+        "менторинг", "менторство", "менторил", "менторила",
+    ),
+    "Performance tuning": (
+        "performance tuning", "performance optimization", "performance optimisation",
+        "оптимизация производительности", "оптимизировал производительность",
+        "оптимизировала производительность", "повышение производительности",
+    ),
+}
+DASHES = str.maketrans("‐‑‒–—", "-----")
+
 ALIASES = {
+    **PRACTICES,
     "GraphRAG": ("graphrag", "graph rag", "graph-rag", "графовый rag"),
     "RAG": ("rag",),
     "PostgreSQL": ("postgresql", "postgres", "постгрес"),
@@ -31,7 +70,8 @@ MENTIONS = re.compile(
 
 
 def entities(text):
-    found = {CANONICAL[m.group().lower()] for m in MENTIONS.finditer(text)}
+    normalized = " ".join(text.translate(DASHES).split())
+    found = {CANONICAL[m.group().lower()] for m in MENTIONS.finditer(normalized)}
     if "A2A" in found:
         found.add("Взаимодействие агентов")
     return found
@@ -50,14 +90,20 @@ def technology_paths(facts, criteria):
         yield dict(paths)
 
 
+def fuse_rankings(vector_ids, paths, limit):
+    if not paths:
+        return vector_ids[:limit]
+    graph_ids = sorted(paths, key=lambda key: (-len(paths[key]), key))
+    scores = defaultdict(float)
+    for channel in (vector_ids, graph_ids):
+        for rank, key in enumerate(channel, 1):
+            scores[key] += 1 / (60 + rank)
+    return sorted(scores, key=lambda key: (-scores[key], key))[:limit]
+
+
 def evidence_paths(facts, criteria, vector_lists):
     results = []
     for paths, vector_ids in zip(technology_paths(facts, criteria), vector_lists, strict=True):
-        graph_ids = sorted(paths, key=lambda key: (-len(paths[key]), key))
-        scores = defaultdict(float)
-        for channel in (vector_ids, graph_ids):
-            for rank, key in enumerate(channel, 1):
-                scores[key] += 1 / (60 + rank)
-        ranked = sorted(scores, key=lambda key: (-scores[key], key))[:5]
+        ranked = fuse_rankings(vector_ids, paths, 5)
         results.append({"vector": vector_ids, "graph": paths, "fused": ranked})
     return results
