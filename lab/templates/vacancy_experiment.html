@@ -25,7 +25,12 @@
 <tbody>
 {% for trial in series.trials %}
 <tr><td>{{ trial.number }}</td><td>{{ trial.label }}<small>{{ trial.hypothesis }}</small></td>
-<td>{{ trial.tokens if trial.tokens is not none else 'нет данных' }}</td><td>{{ trial.issues }}</td>
+<td>{{ trial.tokens if trial.tokens is not none else 'нет данных' }}
+{% if trial.reused_search_tokens %}
+<small>Поиск из исходного отчёта · {{ trial.reused_search_tokens }}.
+Новые вызовы анализа · {{ trial.charged_tokens if trial.charged_tokens is not none else 'нет данных' }}.</small>
+{% endif %}
+</td><td>{{ trial.issues }}</td>
 <td><strong{% if trial.accepted %} class="good"{% endif %}>{{ 'Принято' if trial.accepted else 'Отклонено' }}</strong><small>{{ trial.reason }}</small>
 {% if trial.losses %}
 <details>
@@ -53,6 +58,6 @@
 <label>Порог токенов <input type="number" name="budget" min="1" max="1000000" value="{{ default_budget }}" required></label>
 <button type="submit">Запустить серию · платные вызовы</button>
 </form>
-<small>Модель проверяет по одному изменению на тех же требованиях и фактах. Остановка после трёх отклонений подряд или при достижении порога. Последний запрос может превысить порог.</small>
+<small>Модель проверяет по одному изменению на тех же требованиях и фактах. Для изменений текста и ревью используется сохранённая выдача с известной стоимостью. Остановка после трёх отклонений подряд или при достижении порога. Последний запрос может превысить порог.</small>
 {% endif %}
 </section>

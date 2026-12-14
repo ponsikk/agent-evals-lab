@@ -19,7 +19,7 @@ CHANGES = {
     "compact_review": "Убрать пустые поля из данных для ревьюера.",
     **flow.WRITER_HINTS,
 }
-# Repeat retrieval, writing and review, keeping the measured input invariant.
+# Keep the evidence pool fixed for writing and review experiments.
 PINNED_FIELDS = (
     "text", "facts", "fact_snapshot", "mode", "language", "criteria", "priorities",
     "criterion_categories", "criterion_sub_checks", "vacancy_context", "search_queries",
@@ -46,12 +46,12 @@ class Comparison(BaseModel):
     reason: str = Field(min_length=1, max_length=350)
 
 
-def baseline_tokens(report, events):
+def baseline_usage(report, events):
     """Exclude extraction, which is reused in every trial. Missing usage is unknown."""
     if report.get("resume_review"):
         return None
     stage = None
-    calls = measured = total = 0
+    calls = measured = total = search = 0
     for event in events:
         details = event.get("details", {})
         if event["message"] == "Запрашиваем модель":
@@ -67,7 +67,26 @@ def baseline_tokens(report, events):
                 return None
             measured += 1
             total += inputs + outputs
-    return total if calls == measured and total else None
+            if stage in {"RetrievalGrades", "QueryRewrite"}:
+                search += inputs + outputs
+    return (total, search) if calls == measured and total else None
+
+
+def baseline_tokens(report, events):
+    usage = baseline_usage(report, events)
+    return usage[0] if usage else None
+
+
+def reusable_search(original, summary, changes):
+    cost = summary.get("baseline_search_tokens")
+    if not cost or "single_search" in changes or not original.get("fact_snapshot"):
+        return {}
+    ranked = original["ranked"]
+    if len(ranked) != len(original["criteria"]) or any(
+        key not in original["facts"] for group in ranked for key in group
+    ):
+        return {}
+    return {key: original[key] for key in ("ranked", "retrieval", "search_attempts") if key in original}
 
 
 def can_run(report):
@@ -139,6 +158,7 @@ async def compare(best, candidate, before, after, *, losses):
         disputed.append({
             "change_id": number, "index": loss["index"], "check": loss["check"],
             "prior_ids": loss["fact_ids"], "other_ids": loss["other_ids"],
+            "current_status": loss["before"], "candidate_status": loss["after"],
         })
     judgment = await flow.ask(
         "REVIEWER", Comparison,
@@ -148,6 +168,7 @@ async def compare(best, candidate, before, after, *, losses):
         "(better, same или worse). Учитывай точность оценок, практическую пользу правок и письма. "
         "Удаление выдуманного опыта допустимо. Длину саму по себе не оценивай. Объясни кратко по-русски."
         + (" Для каждого спорного подтверждения из disputed верни один evidence_reviews с его change_id. "
+           "В disputed утверждение сделал current, candidate снял его. Не приписывай его candidate. "
            "Проверь само действие по цитатам prior_ids, other_ids и остальным фактам. "
            "supported — найдено прямое подтверждение хотя бы одним фактом, unsupported — прежний вывод "
            "был домыслом и прямых доказательств нет, uncertain — есть сомнение. Обоснуй со ссылкой на ID. "
@@ -194,9 +215,10 @@ async def propose(best, summary, available):
 
 
 def initial_summary(original, events, limit, budget):
-    baseline = baseline_tokens(original, events)
+    baseline, search = baseline_usage(original, events) or (None, None)
     return {
         "limit": limit, "budget": budget.limit, "baseline_tokens": baseline,
+        "baseline_search_tokens": search,
         "baseline_issues": len(original["issues"]), "best_tokens": baseline, "best_round": 0,
         "trials": [], "changes": list(original.get("trial_changes", [])),
         "diagnostics": [task.title for task in diagnose(original, events)],
@@ -237,14 +259,20 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             changes = [*summary["changes"], proposal.choice]
             trial_id = str(uuid4())
             trace.emit("Оптимизатор", label, гипотеза=proposal.reason, run_id=trial_id)
+            frozen = reusable_search(original, summary, changes)
+            reused = summary["baseline_search_tokens"] if frozen else 0
+            if frozen:
+                trace.emit("Оптимизатор", "Использована исходная выдача поиска", токены_поиска=reused)
             started = budget.used
             lost_before = budget.lost_requests
             state = await invoke_graph(
-                flow.workflow, {**pinned, "trial_changes": changes},
+                flow.workflow, {**pinned, **frozen, "trial_changes": changes},
                 name="vacancy-trial", run_id=trial_id,
             )
             budget.check()
-            tokens = budget.used - started if budget.lost_requests == lost_before else None
+            # Compare full analysis costs. Only new calls count towards the actual budget.
+            charged = budget.used - started if budget.lost_requests == lost_before else None
+            tokens = charged + reused if charged is not None else None
             if original.get("eval_result"):
                 state["eval_result"] = vacancy_evals.grade(state["draft"]["matches"])
             losses = evidence_losses(
@@ -255,6 +283,7 @@ async def run(original, events, limit, budget, *, checkpoint=None):
                 budget.check()
             trial = {
                 "number": number, "choice": proposal.choice, "label": label, "hypothesis": proposal.reason,
+                "charged_tokens": charged, "reused_search_tokens": reused,
                 "tokens": tokens, "issues": len(state["issues"]), "accepted": accepted,
                 "reason": reason, "parent": summary["best_round"], "losses": losses,
             }

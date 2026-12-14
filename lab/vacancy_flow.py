@@ -22,7 +22,7 @@ from .vacancy_agentic_search import (
     MAX_SEARCH_ATTEMPTS, SEARCH_OUTPUT_LIMIT, QueryRewrite, RetrievalGrades, RetrievalQuery,
     merge_paths, split_query,
 )
-from .vacancy_atoms import AtomicDraft, SubCheck, normalize_checks, planned_checks
+from .vacancy_atoms import AtomicDraft, SubCheck, missing_action_source, normalize_checks, planned_checks
 from .vacancy_graph import PRACTICES, entities
 from .vacancy_requirements import (
     API_DESIGN, API_DESIGN_ACTION, CONTEXT_CATEGORIES, Category, Priority, Requirement,
@@ -48,6 +48,8 @@ CONNECTION_RETRY_DELAYS = (2, 5)
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
     "Название инструмента само по себе не подтверждает способ его применения. "
+    "Бизнес-логика не доказывает расширение API. Интерфейс не доказывает работу с дизайнерами, "
+    "внешними клиентами или выпуск в production. Соблюдай это и в письме, и в резюме. "
     "Проверяй действия по прямым свидетельствам на обоих языках. Руководство разработкой "
     "не доказывает проведение код-ревью, а реализация системы не доказывает отладку. "
     "Для code reviews ищи явное проведение ревью кода, для debugging — отладку. "
@@ -653,14 +655,27 @@ def atomic_results(state, draft):
                 "Python", "Факт не подтверждает серверную часть мобильного приложения",
                 требование=item.index, факты=mobile_backend_rejections,
             )
+        rejected = []
+        for atom in checks:
+            if atom.status == "confirmed" and missing_action_source(atom.check, evidence[atom.fact_id]):
+                rejected.append({"check": atom.check, "fact_id": atom.fact_id})
+                atom.status = "needs_clarification"
+                atom.fact_id = None
+                atom.reason = (
+                    "В указанной строке нет прямого подтверждения этой части требования."
+                    if state["language"] == "ru" else "The cited line does not directly support this requirement."
+                )
+        if rejected:
+            trace.emit("Python", "Сняты косвенные подтверждения", требование=item.index, проверки=rejected)
         confirmed = [check.fact_id for check in checks if check.status == "confirmed"]
         status = "gap"
         if confirmed:
             status = "matched" if len(confirmed) == len(checks) else "partial"
         match = Match(
             index=item.index, status=status, facts=list(dict.fromkeys(confirmed)),
-            explanation="" if corrected or mobile_backend_rejections else item.explanation, sub_checks=checks,
-            proposal=item.proposal, proposal_fact=item.proposal_fact,
+            explanation="" if corrected or mobile_backend_rejections or rejected else item.explanation,
+            sub_checks=checks, proposal="" if rejected else item.proposal,
+            proposal_fact="" if rejected else item.proposal_fact,
         )
         source = proposal_source(match.model_dump())
         if match.proposal.strip() and source is None:
@@ -950,7 +965,7 @@ def start_at(s):
     if s.get("resume_review"):
         return "audit"
     if s.get("trial_changes"):
-        return "decompose_query"
+        return "draft" if "ranked" in s else "decompose_query"
     if s.get("benchmark"):
         return "search" if s["mode"] == "demo" else "decompose_query"
     return "extract"
@@ -1016,7 +1031,7 @@ for node in (extract, decompose_query, search, grade_retrieval, rewrite_query, i
 g.add_conditional_edges(
     START,
     start_at,
-    ["search", "decompose_query", "extract", "audit"],
+    ["search", "decompose_query", "extract", "audit", "draft"],
 )
 g.add_conditional_edges(
     "extract", lambda s: "search" if s["mode"] == "demo" else "decompose_query",

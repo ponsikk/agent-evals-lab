@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from openai import APIConnectionError
 
-from lab import activity, vacancies, web
+from lab import activity, vacancies, vacancy_flow, web
 from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
 from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
 from lab.vacancy_experiment import CHANGES, Comparison, EvidenceReview, Proposal, regression
@@ -353,6 +353,63 @@ class VacancyExperiment(unittest.TestCase):
             self.assertIn("проверить по снимку — F16", response.text)
             self.assertNotIn("Руководил командой", response.text)
         self.assertEqual(vacancies.get("legacy")["experiment"], saved["experiment"])
+
+    def test_fixed_evidence_cost_is_comparable_but_not_charged_twice(self):
+        activity.begin("fixed", "Engineer", kind="vacancy")
+        for schema, tokens in (
+            ("RetrievalGrades", 15), ("QueryRewrite", 10), ("RetrievalGrades", 15), ("AtomicDraft", 40),
+        ):
+            activity.emit("fixed", "Модель", "Запрашиваем модель", details={"схема": schema})
+            activity.emit("fixed", "Модель", "Расход токенов", details={
+                "входные_токены": tokens - 1, "выходные_токены": 1,
+            })
+        activity.emit("fixed", "Стенд", "Готово", "done")
+        vacancies.persist_report({**self.base, "id": "fixed", "search_attempts": 2})
+        first = attempt("direct_proof")
+        del first[1]  # No retrieval grading on the fixed pool.
+        self.invoke.side_effect = [*first, *attempt("single_search")]
+        response = self.client.post("/vacancies/fixed/experiment", data={"trials": 2}, follow_redirects=False)
+        key = response.headers["location"].split("/")[-1]
+        path = "/vacancies/" + key
+        summary = vacancies.get(key)["experiment"]
+        self.assertEqual(len(summary["trials"]), 2, summary)
+        writer, search = summary["trials"]
+        self.assertEqual((writer["tokens"], writer["charged_tokens"]), (80, 40))
+        self.assertFalse(writer["accepted"])
+        self.assertEqual((search["tokens"], search["charged_tokens"]), (60, 60))
+        self.assertTrue(search["accepted"])
+        self.assertEqual(summary["used"], 180)
+        self.assertEqual(self.search.await_count, 1)
+        self.assertIn("Поиск из исходного отчёта", self.client.get(path).text)
+        prompt = self.client.get(path + "/improvement").text
+        self.assertIn("Новые вызовы анализа — 40", prompt)
+        self.assertIn("AtomicDraft · запросов 2, с данными о расходе 2, учтено 40", prompt)
+
+    def test_adjacent_experience_does_not_prove_specific_actions(self):
+        checks = ["Extend Java / Spring endpoints", "Work with designers",
+                  "design handover to production", "client-facing flows", "React"]
+        state = {
+            "criteria": ["Full stack"], "criterion_sub_checks": [checks], "language": "en",
+            "ranked": [["F1", "F2"]], "facts": {"F1": "Реализовал бизнес-логику на Java.",
+                                               "F2": "Разработал интерфейс на React для отчётов."},
+        }
+        draft = AtomicDraft(matches=[AtomicMatch(
+            index=1, explanation="All requirements met", proposal="Extended endpoints", proposal_fact="F1",
+            sub_checks=[SubCheck(check=check, status="confirmed", fact_id="F1" if i == 0 else "F2")
+                        for i, check in enumerate(checks)],
+        )], resume="React", letter="Built React interfaces for reporting.")
+        result = vacancy_flow.atomic_results(state, draft)
+        match = result.matches[0]
+        self.assertEqual(match.status, "partial")
+        self.assertEqual(match.facts, ["F2"])
+        self.assertEqual((match.explanation, match.proposal, match.proposal_fact), ("", "", ""))
+        self.assertEqual([a.fact_id for a in match.sub_checks], [None] * 4 + ["F2"])
+        self.assertEqual(result.letter, draft.letter)
+        state["facts"] = {
+            "F1": "Расширял эндпоинты Java / Spring.",
+            "F2": "Работал с дизайнерами от передачи макетов до релиза клиентских сценариев на React.",
+        }
+        self.assertEqual(vacancy_flow.atomic_results(state, draft).matches[0].status, "matched")
 
     def test_no_evidence_loss(self):
         empty = {**self.base, "draft": {"matches": [{"index": 1, "status": "gap", "facts": []}]}}

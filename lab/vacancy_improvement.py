@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .vacancy_activity import RATE_LIMIT_SOURCES
-from .vacancy_atoms import split_cloud_stack
+from .vacancy_atoms import missing_action_source, split_cloud_stack
 from .vacancy_graph import technology_paths
 from .vacancy_requirements import normalize_requirement
 from .vacancy_word import proposal_source
@@ -181,7 +181,13 @@ def diagnose(report, events=()):
         source_errors.append(f"Требование {index}. {edit}, {evidence}.")
 
     review_targets = []
-    disputed = []
+    facts = report.get("facts", {})
+    disputed = [
+        f"Требование {index}. «{atom['check']}» — в {atom['fact_id']} нет прямого подтверждения действия."
+        for index, match in matches.items() for atom in match.get("sub_checks", [])
+        if atom.get("status") == "confirmed" and atom.get("fact_id") in facts
+        and missing_action_source(atom["check"], facts[atom["fact_id"]])
+    ]
     unresolved_revision = []
     repeats = Counter()
     for issue in report.get("issues", []):
@@ -394,6 +400,11 @@ def experiment_prompt(summary, criteria):
             f"  {trial['hypothesis']} Расход {count(trial['tokens'])}, замечаний {trial['issues']}. "
             f"Решение — {verdict}. {trial['reason']}",
         ])
+        if trial.get("reused_search_tokens"):
+            lines.append(
+                f"  Из них поиск по исходному журналу — {trial['reused_search_tokens']}. "
+                f"Новые вызовы анализа — {count(trial['charged_tokens'])}."
+            )
         for loss in trial.get("losses", []):
             lines.extend(loss_lines(loss, criteria))
     lines.extend([
@@ -417,14 +428,22 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
     failures = []
     input_tokens = output_tokens = 0
     usage_available = False
+    requests, measured, costs = Counter(), Counter(), Counter()
+    schema = None
     for event in events:
         details = event.get("details", {})
         if event["message"] == "Запрашиваем модель":
+            schema = details.get("схема") or "неизвестный этап"
+            requests[schema] += 1
             calls.append(
                 f"- {event['actor']} / {details.get('схема', 'схема не сохранена')} / "
                 f"промпт {details.get('версия_промпта', 'не сохранён')}"
             )
         if event["message"] == "Расход токенов":
+            inputs, outputs = details.get("входные_токены"), details.get("выходные_токены")
+            if schema and inputs is not None and outputs is not None:
+                measured[schema] += 1
+                costs[schema] += inputs + outputs
             input_tokens += details.get("входные_токены") or 0
             output_tokens += details.get("выходные_токены") or 0
             usage_available = True
@@ -498,4 +517,11 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
         f"Токены по журналу: вход {input_tokens}, выход {output_tokens}."
         if usage_available else "Данные о токенах отсутствуют.",
     ])
+    if experiment and requests:
+        lines.extend(["", "### Расход по этапам журнала с учётом повторов", ""])
+        for name, total in requests.items():
+            lines.append(
+                f"- {name} · запросов {total}, с данными о расходе {measured[name]}, "
+                f"учтено {costs[name]} токенов."
+            )
     return "\n".join(lines) + "\n"

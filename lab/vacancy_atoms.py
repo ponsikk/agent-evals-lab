@@ -68,6 +68,27 @@ NON_AFFIRMATIVE = re.compile(
 )
 
 
+# Reject a narrow class of inferences only when the cited line lacks even the
+# subject of the requested action. A matching word never grants confirmation.
+_ACTION_PATTERNS = (
+    (r"\b(?:extend\w*|расшир\w*|доработ\w*)\b.{0,60}\b(?:endpoints?|[эе]ндпоинт\w*|ручк\w*)\b",
+     r"\b(?:end[- ]?points?|[эе]ндпоинт\w*|ручк\w*|api|rest\w*|контроллер\w*|controllers?|routes?|маршрут\w*)\b"),
+    (r"\b(?:design hand[- ]?(?:over|off)|передач\w* (?:дизайн\w*|макет\w*))\b",
+     r"\b(?:design\w*|mockups?|layouts?|figma|макет\w*|дизайн\w*)\b"),
+    (r"\b(?:work\w* with designers?|(?:работ\w*|взаимодейств\w*) с дизайнер\w*)\b",
+     r"\b(?:designers?|design team|дизайнер\w*|команд\w* дизайна|ux|ui)\b"),
+    (r"\b(?:client[- ]facing flows?|клиентск\w* сценари\w*)\b",
+     r"\b(?:clients?|customers?|consumers?|клиент\w*|заказчик\w*|покупател\w*|b2[bc])\b"),
+)
+ACTION_ANCHORS = tuple((re.compile(check, re.I), re.compile(source, re.I)) for check, source in _ACTION_PATTERNS)
+
+
+def missing_action_source(check, evidence):
+    return not ALTERNATIVE.search(check) and any(
+        action.search(check) and not source.search(evidence) for action, source in ACTION_ANCHORS
+    )
+
+
 class SubCheck(BaseModel):
     check: str = Field(min_length=1, max_length=450)
     status: AtomicStatus
