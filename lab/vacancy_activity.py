@@ -6,6 +6,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import perf_counter
 
+from openai import APIStatusError
+
 from . import activity
 
 current_run = ContextVar("vacancy_run", default=None)
@@ -66,6 +68,39 @@ def emit(actor, message, **details):
     activity.emit(current_run.get(), actor, message, details=details or None)
 
 
+ACCESS_REASONS = {
+    "security_policy": "Политика безопасности сервиса запрещает доступ. Проверьте доступ к API из этой сети.",
+    "budget": "Исчерпан установленный лимит расходов. Проверьте бюджет ключа и рабочего пространства.",
+    "content_policy": "Сервис отклонил содержимое запроса. Проверьте правила обработки данных.",
+    "permission_denied": "Проверьте разрешения ключа и правила доступа сервиса.",
+}
+
+
+def access_reason(exc):
+    # Some SDK wrappers retain the original body only on the cause. Never log raw API text.
+    for error in (exc, exc.__cause__):
+        body = getattr(error, "body", None)
+        if isinstance(body, dict):
+            body = body.get("error", body)
+        if isinstance(body, dict):
+            meta = body.get("metadata") or {}
+            if isinstance(meta, dict) and meta.get("limit_source") in (
+                "openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit",
+            ):
+                return "budget"
+            if body.get("error_type") in ("content_policy_violation", "refusal"):
+                return "content_policy"
+            body = body.get("message")
+        if isinstance(body, str) and body.strip().lower().rstrip(".") == "access denied by security policy":
+            return "security_policy"
+    return "permission_denied"
+
+
+def access_message(details):
+    reason = ACCESS_REASONS.get(details.get("отказ_доступа"), ACCESS_REASONS["permission_denied"])
+    return "Сервис моделей отказал в доступе (HTTP 403). " + reason
+
+
 def failure(exc):
     details = {"тип": type(exc).__name__}
     if exc.__cause__:
@@ -73,6 +108,8 @@ def failure(exc):
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         details["HTTP"] = status
+    if status == 403 and isinstance(exc, APIStatusError):
+        details["отказ_доступа"] = access_reason(exc)
     if status == 429:
         body = getattr(exc, "body", None)
         error = body.get("error", body) if isinstance(body, dict) else None

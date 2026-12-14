@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
-from openai import RateLimitError
+from openai import PermissionDeniedError, RateLimitError
 
 from lab import web
 from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
@@ -44,6 +44,50 @@ class DeferredReview(unittest.TestCase):
             {"raw": truncated, "parsed": None, "parsing_error": None},
             expected="Ответ Audit усечён", trace_field='"завершение": "length"',
             evidence=("length", "4 096"),
+        )
+
+    def test_access_denied_at_criteria_is_visible_without_retry_or_private_response(self):
+        error = PermissionDeniedError(
+            "private-model-output", response=httpx.Response(403, request=httpx.Request("POST", "https://example.com")),
+            body={"error": "Access denied by security policy.", "raw": "private-transport-data"},
+        )
+        model = Mock()
+        invoke = AsyncMock(side_effect=error)
+        model.with_structured_output.return_value.ainvoke = invoke
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {
+                "LAB_DB": str(Path(directory) / "reports.db"), "ACTIVITY_DB": str(Path(directory) / "events.db"),
+                "MODEL_API_KEY": "mock-key", "WRITER_MODEL": "qwen/qwen-plus",
+                "REVIEWER_MODEL": "reviewer", "SECOND_REVIEWER_MODEL": "backup",
+            }),
+            TestClient(web.app) as client,
+            patch("lab.vacancies.read_vacancy_link", new=AsyncMock(return_value=("Engineer", "Нужен Python", None))),
+            patch("lab.vacancy_flow.chat", return_value=model),
+        ):
+            client.post("/vacancies/profile", data={"facts": "Разрабатывал на Python"})
+            started = client.post("/vacancies/analyze", data={
+                "mode": "live", "source": "link", "watch": "true", "ref": "https://example.com/job",
+            }, follow_redirects=False)
+            key = urlsplit(started.headers["location"]).path.rsplit("/", 1)[-1]
+            trace = client.get(f"/api/runs/{key}/events").text
+            prompt = client.get(f"/vacancies/{key}/improvement").text
+            self.assertIn('"state": "failed"', trace)
+            invoke.assert_awaited_once()
+            for output in (trace, prompt):
+                for term in ("HTTP 403", "Политика безопасности", "Criteria", "qwen/qwen-plus"):
+                    self.assertIn(term, output)
+                for secret in ("mock-key", "private-transport-data", "private-model-output"):
+                    self.assertNotIn(secret, output)
+
+    def test_budget_denial_preserves_draft(self):
+        self.check_recovery(
+            PermissionDeniedError(
+                "private-model-output", response=httpx.Response(403, request=httpx.Request("POST", "https://example.com")),
+                body={"error": {"metadata": {"limit_source": "openrouter_key_limit", "raw": "private-transport-data"}}},
+            ),
+            expected="Отказ в доступе к модели", trace_field='"HTTP": 403',
+            evidence=("Audit", "HTTP 403", "лимит расходов"),
         )
 
     def test_rate_limit_diagnosis_and_manual_retry(self):

@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from .vacancy_activity import RATE_LIMIT_SOURCES
+from .vacancy_activity import RATE_LIMIT_SOURCES, access_message
 from .vacancy_atoms import missing_action_source, split_cloud_stack
 from .vacancy_graph import technology_paths
 from .vacancy_requirements import normalize_requirement
@@ -51,7 +51,11 @@ def review_failure(events):
         if finish:
             failure_fields.append(f"причина завершения {finish}")
         observations.append(" · ".join(field for field in failure_fields if field))
-        if status == 429:
+        if status == 403:
+            title = "Ревью · Отказ в доступе к модели"
+            observations.append(access_message(details))
+            change = "Повторить ревью сохранённого черновика после восстановления доступа к API."
+        elif status == 429:
             title = "Ревью · Ограничение частоты запросов"
             source = details.get("источник_лимита")
             if source in RATE_LIMIT_SOURCES:
@@ -461,6 +465,8 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
             input_tokens += details.get("входные_токены") or 0
             output_tokens += details.get("выходные_токены") or 0
             usage_available = True
+        if event["message"] == "Ошибка запроса модели" and details.get("HTTP") == 403:
+            failures.append(f"- {event['actor']} · {details.get('схема', 'модель')} · {access_message(details)}")
         if event["state"] in ("failed", "cancelled") or event["message"].endswith(" · ошибка"):
             error = details.get("тип")
             failure = f"- {event['actor']} · {event['message']}"

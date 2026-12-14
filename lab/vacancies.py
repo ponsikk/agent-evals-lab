@@ -219,7 +219,9 @@ async def analyze(
             "Проверьте язык отклика и текст требований: результат анализа не прошёл проверку.",
         ) from exc
     except Exception as exc:
-        activity.emit(key, "Стенд", "Ошибка анализа", "failed", details=vacancy_activity.failure(exc))
+        details = vacancy_activity.failure(exc)
+        denial = vacancy_activity.access_message(details) if "отказ_доступа" in details else None
+        activity.emit(key, "Стенд", denial or "Ошибка анализа", "failed", details=details)
         if "text/html" in request.headers.get("accept", ""):
             return RedirectResponse(f"/vacancies/activity/{key}", status_code=303)
         logging.getLogger(__name__).warning(
@@ -229,10 +231,10 @@ async def analyze(
             return home(
                 request,
                 ref=ref,
-                link_error="Анализ прервался. Проверьте подключение к моделям и Qdrant и повторите запуск.",
+                link_error=denial or "Анализ прервался. Проверьте подключение к моделям и Qdrant и повторите запуск.",
             )
         raise HTTPException(
-            502, "Не удалось завершить анализ. Проверьте доступность моделей и Qdrant."
+            502, denial or "Не удалось завершить анализ. Проверьте доступность моделей и Qdrant."
         ) from exc
     activity.emit(key, "SQLite", "Отчёт сохранён", "done")
     return response
@@ -260,10 +262,10 @@ async def background_link(key, ref, lines):
             logging.getLogger(__name__).warning(
                 "Vacancy analysis %s failed: %s", key, type(exc).__name__
             )
-            activity.emit(
-                key, "Стенд", "Проверка завершилась ошибкой. Проверьте события выше.",
-                "failed", details=vacancy_activity.failure(exc),
-            )
+            details = vacancy_activity.failure(exc)
+            message = (vacancy_activity.access_message(details) if "отказ_доступа" in details
+                       else "Проверка завершилась ошибкой. Проверьте события выше.")
+            activity.emit(key, "Стенд", message, "failed", details=details)
         else:
             activity.emit(key, "SQLite", "Отчёт сохранён", "done")
 

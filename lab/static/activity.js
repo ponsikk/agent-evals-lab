@@ -25,7 +25,14 @@ source.onmessage = (event) => {
   const actor = document.createElement('strong');
   actor.textContent = item.actor;
   const detail = document.createElement('span');
-  detail.textContent = item.message;
+  // Older journals only expose the model error code inside event details.
+  const modelDenied = item.details?.HTTP === 403 &&
+    (item.message === 'Ошибка запроса модели' ||
+     (item.state === 'failed' && /PermissionDeniedError$/.test(item.details.тип)));
+  const message = modelDenied && !item.message.includes('HTTP 403')
+    ? 'Сервис моделей отказал в доступе (HTTP 403). Проверьте доступ к API и разрешения ключа.'
+    : item.message;
+  detail.textContent = message;
   if (item.details !== undefined) {
     const box = document.createElement('details');
     const summary = document.createElement('summary');
@@ -45,7 +52,7 @@ source.onmessage = (event) => {
     tokenTotal.textContent = `Токены по данным моделей · вход ${inputTokens} · выход ${outputTokens}`;
     tokenTotal.hidden = false;
   }
-  current.textContent = item.message;
+  current.textContent = message;
   if (item.state !== 'running') {
     source.close();
     panel.classList.add('finished');
