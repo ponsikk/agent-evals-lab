@@ -391,8 +391,16 @@ def experiment_prompt(summary, criteria):
         f"Исходных замечаний: {summary['baseline_issues']}.",
         "Исходные сигналы: " + (", ".join(summary["diagnostics"]) or "нет") + ".",
         "Выбранные настройки: " + (", ".join(summary["changes"]) or "стандартные") + ".",
-        "", "### Проверенные гипотезы", "",
     ]
+    initial, winner = summary.get("baseline_first_pass"), summary.get("best_first_pass")
+    if initial is not None and winner is not None:
+        lines.extend([
+            f"Первый проход с поиском — {initial} → {winner} токенов.",
+            f"Повторы автора и ревьюера — {summary['baseline_tokens'] - initial} → "
+            f"{summary['best_tokens'] - winner} токенов.",
+            "При равном качестве проверяй экономию от 5% и на первом проходе, и за весь анализ.",
+        ])
+    lines.extend(["", "### Проверенные гипотезы", ""])
     for trial in summary["trials"]:
         verdict = "принято" if trial["accepted"] else "отклонено"
         lines.extend([
@@ -400,6 +408,11 @@ def experiment_prompt(summary, criteria):
             f"  {trial['hypothesis']} Расход {count(trial['tokens'])}, замечаний {trial['issues']}. "
             f"Решение — {verdict}. {trial['reason']}",
         ])
+        if trial.get("cost_warning"):
+            lines.append("  Перепроверка по журналу. " + trial["cost_warning"])
+        if trial.get("first_pass_tokens") is not None:
+            lines.append(f"  Первый проход — {trial['first_pass_tokens']}, "
+                         f"повторы — {trial['tokens'] - trial['first_pass_tokens']}.")
         if trial.get("reused_search_tokens"):
             lines.append(
                 f"  Из них поиск по исходному журналу — {trial['reused_search_tokens']}. "
@@ -409,7 +422,8 @@ def experiment_prompt(summary, criteria):
             lines.extend(loss_lines(loss, criteria))
     lines.extend([
         "", "### Задание для Codex", "",
-        ("Воспроизведи выигрыш выбранной конфигурации и проверь вклад каждого принятого изменения."
+        ("Проверь вклад каждого принятого изменения на одинаковых входах. Отдели экономию на первом "
+         "проходе от стоимости доработок. Одна попытка не доказывает устойчивый выигрыш."
          if best else "Выигрыш не подтверждён. Проверь причины отклонений и предложи другую измеримую гипотезу."),
         "Изучи lab/vacancy_flow.py и lab/vacancy_experiment.py. Проверь код, промпты и расход по этапам. "
         "Закрепи результат обезличенным тестом. Проверь на других вакансиях сохранность подтверждённых фактов, "

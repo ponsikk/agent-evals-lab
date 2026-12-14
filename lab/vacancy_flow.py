@@ -233,7 +233,7 @@ async def structured_reply(role, schema, messages):
             raw = response["raw"]
             usage = raw.usage_metadata or {}
             if budget:
-                budget.record(usage)
+                budget.record(usage, schema.__name__)
             metadata = raw.response_metadata
             finish = metadata.get("finish_reason") or metadata.get("stop_reason")
             truncated = finish in ("length", "max_tokens")
@@ -615,6 +615,31 @@ def constrain_matches(state, draft):
             if state["language"] == "ru"
             else "The evidence supports part of the requirement. API design is not explicitly documented."
         )
+    return limit_proposals(state, draft)
+
+
+def limit_proposals(state, draft):
+    """Keep one replacement per Word source line, without removing assessments."""
+    priorities = state.get("priorities", [])
+    order = {"required": 0, "responsibility": 1, "preferred": 2}
+
+    def rank(match):
+        priority = priorities[match.index - 1] if 1 <= match.index <= len(priorities) else None
+        return order.get(priority, 3), match.index
+
+    selected = set()
+    removed = []
+    for match in sorted(draft.matches, key=rank):
+        if not match.proposal.strip():
+            continue
+        source = proposal_source(match.model_dump())
+        if source in selected or len(selected) >= 3:
+            removed.append(match.index)
+            match.proposal = match.proposal_fact = ""
+        else:
+            selected.add(source)
+    if removed:
+        trace.emit("Python", "Отобраны правки для разных строк резюме", исключены=removed)
     return draft
 
 
@@ -692,7 +717,7 @@ def atomic_results(state, draft):
             )
             match = match.model_copy(update={"proposal": "", "proposal_fact": ""})
         matches.append(match)
-    return Draft(matches=matches, resume=draft.resume, letter=draft.letter)
+    return limit_proposals(state, Draft(matches=matches, resume=draft.resume, letter=draft.letter))
 
 
 # Only these predefined, additive instructions can be selected by the optimizer.
@@ -764,7 +789,7 @@ async def draft(s):
                "Оцени каждое требование по индексам от 1. Верни статус, ссылки на факты и объяснение. ")
             + "При неполном подтверждении укажи конкретно недостающую часть. "
             "Новые подробности в explanation добавлять нельзя. Покажи до трёх самых ценных "
-            "адаптаций: в proposal переформулируй подтверждённое действие из одной исходной строки. "
+            "адаптаций для разных строк. В proposal переформулируй подтверждённое действие из одной исходной строки. "
             "В proposal_fact укажи ID этой строки. Сохраняй роль, стаж, проект и масштаб источника. "
             "Если часть требования осталась пробелом, опиши только ту часть, которая подтверждена "
             "выбранной строкой. Оставь proposal пустым, если переформулировка ничего не улучшает. "
@@ -859,7 +884,9 @@ async def audit(s):
                 Audit,
                 EVIDENCE_RULES
                 + "Сверь оценки, включая атомы sub_checks, объяснения, правки и письмо с фактами, ролью и периодом. "
-                "Верни список issues с issue_type и comment. "
+                "Верни список issues с issue_type и comment. Пропускай подтверждённые высказывания. "
+                "Для unsupported_claim назови конкретно, какая часть цитаты не доказана. "
+                "Подтверждение вроде «This is supported» допустимо только как editorial_note. "
                 "unsupported_claim — цитата утверждает неподтверждённый факт. "
                 "role_mismatch — цитата переносит подтверждённый опыт в другую роль. "
                 "Для этих типов укажи field, точную quote без внешних кавычек, fact_id если применим, "
@@ -920,12 +947,12 @@ async def revise(s):
             EVIDENCE_RULES
             + (ATOMIC_INSTRUCTIONS if atomic else
                "Сохрани перечень требований и пересчитай явно ошибочные статусы. ")
-            + "Доработай весь предыдущий комплект по замечаниям. "
+            + "Доработай весь предыдущий комплект по замечаниям. Оставь до трёх правок для разных исходных строк. "
             "Удали неподтверждённые утверждения из объяснения, правок, опыта и письма. "
             "Привязывай правки к подтверждённому исходному факту и сохраняй роль, даты и язык."
             + writer_hints(s),
             {
-                "criteria": s["criteria"],
+                "criteria": s["criteria"], "priorities": s.get("priorities", []),
                 **({"sub_checks": s["criterion_sub_checks"]} if atomic else {}),
                 "facts": available_evidence(s),
                 "language": s["language"],

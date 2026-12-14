@@ -1,5 +1,6 @@
 """Typed reviewer output and deterministic vacancy export policy."""
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,6 +37,40 @@ class Audit(BaseModel):
     issues: list[ReviewIssue]
     needs_resume_update: bool = True
     resume_reason: str = ""
+
+
+# A reviewer sometimes labels an explicit confirmation as unsupported_claim.
+# Only trust a standalone verdict after checking the quote and source references.
+CONFIRMATION = re.compile(
+    r"(?:^|[.!]\s+)(?:this (?:claim |statement )?is (?:fully )?supported|"
+    r"(?:утверждение|формулировка|это) (?:полностью )?подтвержден[оа](?: фактами)?)\.?$", re.I,
+)
+QUALIFICATION = re.compile(
+    r"\b(?:but|not|no|never|without|only|except|however|although|partially|partly|unsupported|"
+    r"missing|unclear|unverified|overstat\w*|mismatch\w*|incorrect\w*|lack\w*|"
+    r"но|однако|не|нет|лишь|только|частично|кроме|без|отсутств\w*|ошиб\w*|недостат\w*)\b|n't|\?", re.I,
+)
+
+
+def explicit_confirmation(issue, evidence):
+    if issue.issue_type != "unsupported_claim":
+        return False
+    comment = issue.comment.strip()
+    verdict = CONFIRMATION.search(comment)
+    if not verdict or QUALIFICATION.search(comment):
+        return False
+    # Ignore an optional restatement of the quote. Any remaining explanation
+    # must explicitly affirm the claim, not merely end in a positive phrase.
+    explanation = re.sub(r"^The (?:resume|letter) states '[^']+'\s*", "", comment[:verdict.start()], flags=re.I)
+    if explanation and not all(
+        re.match(r"^F\d+(?:/F\d+)*\s+(?:confirms?|supports?|подтвержда\w*)\s+", part.strip(), re.I)
+        for part in re.split(r";\s*|[.!]\s+", explanation)
+    ):
+        return False
+    sources = set(re.findall(r"\bF\d+\b", comment))
+    if issue.fact_id:
+        sources.add(issue.fact_id)
+    return bool(sources) and sources <= evidence.keys()
 
 
 def review_findings(draft, review, evidence):
@@ -96,7 +131,11 @@ def review_findings(draft, review, evidence):
             continue
         quote = " ".join((issue.quote or "").split())
         if quote and quote in " ".join(text.split()):
-            blockers.append(f"{field}, «{quote}»: {issue.comment}")
+            if explicit_confirmation(issue, evidence):
+                notes.append({**issue.model_dump(exclude_none=True), "issue_type": "editorial_note",
+                              "reference": "explicit_confirmation"})
+            else:
+                blockers.append(f"{field}, «{quote}»: {issue.comment}")
         else:
             reference_errors.append(f"{field}: не найдена цитата, на которую сослался ревьюер.")
     return list(dict.fromkeys(blockers)), list(dict.fromkeys(reference_errors)), notes

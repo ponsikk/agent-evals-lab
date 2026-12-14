@@ -57,6 +57,31 @@ class ReviewPolicy(unittest.IsolatedAsyncioTestCase):
         ask.assert_awaited_once()
         self.assertEqual(ask.await_args.args[0], "REVIEWER")
 
+    async def test_mislabeled_confirmation_is_a_note_only_with_valid_references(self):
+        item = {**CONFIRMATION, "issue_type": "unsupported_claim",
+                "comment": "The resume states 'Led a team.' F1 confirms team leadership. This is supported."}
+        for comment in (item["comment"], "F1 подтверждает опыт. Утверждение подтверждено."):
+            review = Audit.model_validate(review_payload({**item, "comment": comment}))
+            with patch("lab.vacancy_flow.ask", new=AsyncMock(return_value=review)) as ask:
+                result = await workflow.ainvoke(state())
+            ask.assert_awaited_once()
+            self.assertEqual(result["issues"], [])
+            self.assertEqual(result["review_notes"][0]["reference"], "explicit_confirmation")
+
+        for changes in (
+            {"comment": "F1 confirms leadership but not duration. This is supported."},
+            {"comment": "F1 confirms leadership. Duration is invented. This is supported."},
+            {"comment": "F1 confirms leadership. This is not supported."},
+            {"comment": "F2 confirms leadership. This is supported."},
+            {"issue_type": "role_mismatch"}, {"fact_id": "F99"}, {"quote": "Missing quote"},
+        ):
+            with self.subTest(changes=changes):
+                review = Audit.model_validate(review_payload({**item, **changes}))
+                with patch("lab.vacancy_flow.ask", new=AsyncMock(return_value=review)):
+                    result = await audit(state())
+                self.assertEqual(len(result["issues"]), 1)
+                self.assertEqual(result["review_notes"], [])
+
     async def test_each_actionable_type_still_blocks_and_routes_to_the_author(self):
         blockers = (
             {

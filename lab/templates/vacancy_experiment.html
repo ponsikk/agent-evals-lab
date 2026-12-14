@@ -8,6 +8,11 @@
 {{ series.baseline_tokens if series.baseline_tokens is not none else 'нет данных' }} → {{ series.best_tokens if series.best_tokens is not none else 'нет данных' }}.
 Замечания {{ series.baseline_issues }} → {{ s.issues|length }}.
 <small>Вся серия, включая выбор гипотез и сравнение · {{ series.used }} токенов{% if series.incomplete %} (частичные данные){% endif %}</small></p>
+{% if series.baseline_first_pass and series.best_first_pass %}
+<p>Первый проход с поиском · {{ series.baseline_first_pass }} → {{ series.best_first_pass }} токенов.
+Повторы автора и ревьюера · {{ series.baseline_tokens - series.baseline_first_pass }} → {{ series.best_tokens - series.best_first_pass }}.
+<small>При равном качестве для победы нужна экономия от 5% и на первом проходе, и за весь анализ.</small></p>
+{% endif %}
 {% if continuation %}
 <a class="entry" href="/vacancies/{{ continuation }}">Открыть продолжение серии →</a>
 {% elif can_resume %}
@@ -26,12 +31,16 @@
 {% for trial in series.trials %}
 <tr><td>{{ trial.number }}</td><td>{{ trial.label }}<small>{{ trial.hypothesis }}</small></td>
 <td>{{ trial.tokens if trial.tokens is not none else 'нет данных' }}
+{% if trial.first_pass_tokens %}
+<small>Первый проход · {{ trial.first_pass_tokens }}. Повторы · {{ trial.tokens - trial.first_pass_tokens }}.</small>
+{% endif %}
 {% if trial.reused_search_tokens %}
 <small>Поиск из исходного отчёта · {{ trial.reused_search_tokens }}.
 Новые вызовы анализа · {{ trial.charged_tokens if trial.charged_tokens is not none else 'нет данных' }}.</small>
 {% endif %}
 </td><td>{{ trial.issues }}</td>
 <td><strong{% if trial.accepted %} class="good"{% endif %}>{{ 'Принято' if trial.accepted else 'Отклонено' }}</strong><small>{{ trial.reason }}</small>
+{% if trial.cost_warning %}<small>Перепроверка по журналу. {{ trial.cost_warning }}</small>{% endif %}
 {% if trial.losses %}
 <details>
 <summary>Снятые подтверждения · {{ trial.losses|length }}</summary>

@@ -3,7 +3,7 @@
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 
 from . import activity
@@ -31,6 +31,7 @@ class Budget:
     incomplete: bool = False
     stopped: bool = False
     lost_requests: int = 0
+    calls: list[tuple[str, int]] = field(default_factory=list)
 
     def check(self):
         if self.stopped:
@@ -40,12 +41,14 @@ class Budget:
         if self.used >= self.limit:
             raise ExperimentStopped("Достигнут порог токенов.")
 
-    def record(self, usage):
+    def record(self, usage, schema=""):
         inputs = usage.get("input_tokens")
         outputs = usage.get("output_tokens")
         if inputs is None or outputs is None or not (inputs or outputs):
             self.incomplete = True
-        self.used += (inputs or 0) + (outputs or 0)
+        tokens = (inputs or 0) + (outputs or 0)
+        self.used += tokens
+        self.calls.append((schema, tokens))
 
 
 @contextmanager

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from openai import APIConnectionError
 
-from lab import activity, vacancies, vacancy_flow, web
+from lab import activity, vacancies, vacancy_experiment, vacancy_flow, web
 from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
 from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
 from lab.vacancy_experiment import CHANGES, Comparison, EvidenceReview, Proposal, regression
@@ -410,6 +410,77 @@ class VacancyExperiment(unittest.TestCase):
             "F2": "Работал с дизайнерами от передачи макетов до релиза клиентских сценариев на React.",
         }
         self.assertEqual(vacancy_flow.atomic_results(state, draft).matches[0].status, "matched")
+
+    def test_cheaper_only_because_of_revision_is_not_a_win(self):
+        # First pass 63, revision 60, candidate 60. The first-pass saving is below 5%.
+        original = {**self.base, "id": "revised", "review_history": [["Correct the role"], []]}
+        vacancies.persist_report(original)
+        activity.begin("revised", "Developer", kind="vacancy")
+        for schema, tokens in (("AtomicDraft", 33), ("Audit", 30), ("AtomicDraft", 30), ("Audit", 30)):
+            activity.emit("revised", "Model", "Запрашиваем модель", details={"схема": schema})
+            activity.emit("revised", "Model", "Расход токенов", details={
+                "входные_токены": tokens - 2, "выходные_токены": 2,
+            })
+        activity.emit("revised", "Lab", "Done", "done")
+        self.invoke.side_effect = attempt("priorities")
+        response = self.client.post("/vacancies/revised/experiment", data={"trials": 1}, follow_redirects=False)
+        key = response.headers["location"].split("/")[-1]
+        summary = vacancies.get(key)["experiment"]
+        self.assertEqual(summary["baseline_tokens"], 123)
+        self.assertEqual(summary["baseline_first_pass"], 63)
+        self.assertEqual(summary["best_round"], 0)
+        trial = summary["trials"][0]
+        self.assertEqual(trial["first_pass_tokens"], 60)
+        self.assertIn("экономия 5% не подтверждена", trial["reason"])
+        self.assertEqual(summary["used"], 100)
+        self.assertIn("Повторы автора и ревьюера — 60 → 60", self.client.get(f"/vacancies/{key}/improvement").text)
+
+        # A historical win is annotated without rewriting the original decision.
+        summary.pop("baseline_first_pass")
+        summary.update(best_round=1, best_tokens=60)
+        trial.update(accepted=True, reason="При равном качестве сэкономлено не менее 5% токенов.")
+        vacancy_experiment.restore_costs(
+            summary, vacancies.load_run_events("revised"), vacancies.load_run_events(key),
+        )
+        self.assertEqual(summary["best_first_pass"], 60)
+        self.assertIn("экономия 5% не подтверждена", trial["cost_warning"])
+        self.assertTrue(trial["accepted"])
+
+    def test_first_pass_counts_both_retrieval_rounds_and_separates_rewrites(self):
+        cost = vacancy_experiment.analysis_cost([
+            ("Criteria", 50), ("RetrievalGrades", 10), ("QueryRewrite", 5), ("RetrievalGrades", 8),
+            ("AtomicDraft", 20), ("Audit", 25), ("AtomicDraft", 40), ("Audit", 30),
+        ])
+        self.assertEqual(cost, (138, 23, 68))
+        self.assertEqual(vacancy_experiment.analysis_cost([
+            ("AtomicDraft", 20), ("Audit", 25), ("Audit", 12),
+        ], reused=23), (80, 23, 68))
+
+    def test_proposals_prioritize_required_and_distinct_sources_on_draft_and_revision(self):
+        state = {
+            **self.base, "criteria": ["Task"] * 5, "criterion_sub_checks": [["Task"]] * 5,
+            "priorities": ["preferred", "preferred", "responsibility", "required", "required"],
+            "facts": {key: "Completed task" for key in ("F1", "F2", "F3", "F4")},
+            "ranked": [["F1", "F2", "F3", "F4"]] * 5,
+        }
+        draft = AtomicDraft(matches=[
+            AtomicMatch(index=i, explanation="Done", proposal=f"Completed task {i}", proposal_fact=key,
+                        sub_checks=[SubCheck(check="Task", status="confirmed", fact_id=key)])
+            for i, key in enumerate(["F1", "F2", "F3", "F1", "F4"], 1)
+        ], resume="Experience", letter="Letter")
+        with patch("lab.vacancy_flow.ask", new=AsyncMock(return_value=draft)):
+            first = asyncio.run(vacancy_flow.draft(state))["draft"]
+            revised = asyncio.run(vacancy_flow.revise({**state, "issues": ["Fix"]}))["draft"]
+        for result in (first, revised):
+            self.assertEqual(len(result["matches"]), 5)
+            self.assertEqual([m["proposal_fact"] for m in result["matches"]], ["", "", "F3", "F1", "F4"])
+            self.assertEqual([m["status"] for m in result["matches"]], ["matched"] * 5)
+            self.assertEqual(result["letter"], "Letter")
+            self.assertFalse(result["matches"][0]["proposal"])
+            compact = vacancy_experiment.comparison_draft(result)
+            self.assertNotIn("proposal", compact["matches"][0])
+            self.assertEqual(compact["letter"], result["letter"])
+            self.assertEqual(compact["matches"][3]["proposal"], "Completed task 4")
 
     def test_no_evidence_loss(self):
         empty = {**self.base, "draft": {"matches": [{"index": 1, "status": "gap", "facts": []}]}}

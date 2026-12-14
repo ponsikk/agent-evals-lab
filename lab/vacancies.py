@@ -405,7 +405,9 @@ def load_run_events(key):
 
 def needs_trial_history(report):
     series = report.get("experiment")
-    return series and any("losses" not in trial for trial in series["trials"])
+    return series and (
+        "baseline_first_pass" not in series or any("losses" not in trial for trial in series["trials"])
+    )
 
 
 def restore_trial_history(report, events):
@@ -425,7 +427,11 @@ def restore_trial_history(report, events):
         seen.add(previous)
         history[:0] = load_run_events(previous)
         previous = get(previous).get("experiment", {}).get("resumed_from")
-    recover_trial_losses(report, baseline, history)
+    series = report["experiment"]
+    if "baseline_first_pass" not in series and report.get("previous_report"):
+        vacancy_experiment.restore_costs(series, load_run_events(report["previous_report"]), history)
+    if any("losses" not in trial for trial in series["trials"]):
+        recover_trial_losses(report, baseline, history)
 
 
 def continuation(key):

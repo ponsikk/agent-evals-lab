@@ -46,35 +46,85 @@ class Comparison(BaseModel):
     reason: str = Field(min_length=1, max_length=350)
 
 
-def baseline_usage(report, events):
-    """Exclude extraction, which is reused in every trial. Missing usage is unknown."""
-    if report.get("resume_review"):
-        return None
+def analysis_cost(calls, reused=0):
+    """Count all retrieval rounds, but separate repeated writing and review."""
+    total = search = reused
+    repeated = 0
+    seen = set()
+    for schema, tokens in calls:
+        if schema in {"Criteria", "Proposal", "Comparison"}:
+            continue
+        total += tokens
+        if schema in {"RetrievalGrades", "QueryRewrite"}:
+            search += tokens
+        elif schema in {"Draft", "AtomicDraft", "Audit"}:
+            if schema in seen:
+                repeated += tokens
+            seen.add(schema)
+    return total, search, total - repeated
+
+
+def logged_cost(events, reused=0):
+    calls = []
     stage = None
-    calls = measured = total = search = 0
     for event in events:
-        details = event.get("details", {})
+        details = event.get("details") or {}
         if event["message"] == "Запрашиваем модель":
+            if stage is not None:
+                return None
             stage = details.get("схема")
             if not stage:
                 return None
-            if stage != "Criteria":
-                calls += 1
-        elif event["message"] == "Расход токенов" and stage != "Criteria":
+        elif event["message"] == "Расход токенов":
             inputs = details.get("входные_токены")
             outputs = details.get("выходные_токены")
-            if inputs is None or outputs is None:
+            if not stage or inputs is None or outputs is None or not (inputs or outputs):
                 return None
-            measured += 1
-            total += inputs + outputs
-            if stage in {"RetrievalGrades", "QueryRewrite"}:
-                search += inputs + outputs
-    return (total, search) if calls == measured and total else None
+            calls.append((stage, inputs + outputs))
+            stage = None
+    cost = analysis_cost(calls, reused)
+    return cost if stage is None and cost[0] > reused else None
+
+
+def baseline_usage(report, events):
+    cost = None if report.get("resume_review") else logged_cost(events)
+    return cost[:2] if cost else None
 
 
 def baseline_tokens(report, events):
     usage = baseline_usage(report, events)
     return usage[0] if usage else None
+
+
+def saves_tokens(before, after):
+    return bool(before and after is not None and after * 100 <= before * 95)
+
+
+def restore_costs(summary, baseline_events, events):
+    """Annotate older reports without changing the saved winner or decisions."""
+    baseline = logged_cost(baseline_events)
+    if not baseline or baseline[0] != summary["baseline_tokens"]:
+        return
+    summary["baseline_first_pass"] = baseline[2]
+    passes = {0: baseline[2]}
+    trials = {trial["number"]: trial for trial in summary["trials"]}
+    start = 0
+    for pos, event in enumerate(events):
+        details = event.get("details") or {}
+        if event["actor"] != "Оптимизатор" or "number" not in details:
+            continue
+        trial = trials.get(details["number"])
+        batch, start = events[start:pos], pos + 1
+        if not trial:
+            continue
+        cost = logged_cost(batch, trial.get("reused_search_tokens", 0))
+        if cost and cost[0] == trial["tokens"]:
+            trial["first_pass_tokens"] = passes[trial["number"]] = cost[2]
+            parent = passes.get(trial["parent"])
+            if (trial["accepted"] and trial["reason"].startswith("При равном качестве сэкономлено")
+                    and parent and not saves_tokens(parent, cost[2])):
+                trial["cost_warning"] = "На первом проходе экономия 5% не подтверждена."
+    summary["best_first_pass"] = passes.get(summary["best_round"])
 
 
 def reusable_search(original, summary, changes):
@@ -144,7 +194,21 @@ def assess_losses(losses, reviews):
     return None
 
 
-async def compare(best, candidate, before, after, *, losses):
+def comparison_draft(draft):
+    """Omit empty optional fields, retaining every assessment and its reasons."""
+    def populated(row):
+        return {k: v for k, v in row.items() if v is not None and v != ""}
+
+    matches = []
+    for row in draft["matches"]:
+        item = populated(row)
+        if "sub_checks" in row:
+            item["sub_checks"] = [populated(check) for check in row["sub_checks"]]
+        matches.append(item)
+    return {**draft, "matches": matches}
+
+
+async def compare(best, candidate, before, after, *, losses, first_before, first_after):
     blocker = regression(best, candidate)
     if blocker:
         return False, blocker
@@ -177,7 +241,7 @@ async def compare(best, candidate, before, after, *, losses):
         {
             "criteria": best["criteria"], "priorities": best.get("priorities", []),
             "facts": evidence, "disputed": disputed,
-            "current": best["draft"], "candidate": candidate["draft"],
+            "current": comparison_draft(best["draft"]), "candidate": comparison_draft(candidate["draft"]),
         },
     )
     if losses and (blocker := assess_losses(losses, judgment.evidence_reviews)):
@@ -190,8 +254,10 @@ async def compare(best, candidate, before, after, *, losses):
         return True, "Улучшено качество. " + judgment.reason
     if best.get("eval_result") and candidate["eval_result"]["passed"] > best["eval_result"]["passed"]:
         return True, "Больше правильных ответов на эталоне."
-    if before and after is not None and after * 100 <= before * 95:
-        return True, "При равном качестве сэкономлено не менее 5% токенов."
+    if saves_tokens(before, after):
+        if not saves_tokens(first_before, first_after):
+            return False, "На первом проходе экономия 5% не подтверждена. Доработки учтены отдельно."
+        return True, "При равном качестве экономия от 5% на первом проходе и по итогам анализа."
     return False, "Нет измеримого улучшения. " + judgment.reason
 
 
@@ -207,7 +273,7 @@ async def propose(best, summary, available):
             "tokens": summary["best_tokens"], "search_rounds": best.get("search_attempts"),
             "issues": best["issues"][:5], "diagnostics": summary["diagnostics"],
             "history": [
-                {key: value for key, value in trial.items() if key != "losses"}
+                {key: trial[key] for key in ("number", "parent", "choice", "tokens", "accepted", "reason")}
                 for trial in summary["trials"]
             ],
         },
@@ -215,10 +281,11 @@ async def propose(best, summary, available):
 
 
 def initial_summary(original, events, limit, budget):
-    baseline, search = baseline_usage(original, events) or (None, None)
+    cost = None if original.get("resume_review") else logged_cost(events)
+    baseline, search, first = cost or (None, None, None)
     return {
         "limit": limit, "budget": budget.limit, "baseline_tokens": baseline,
-        "baseline_search_tokens": search,
+        "baseline_search_tokens": search, "baseline_first_pass": first, "best_first_pass": first,
         "baseline_issues": len(original["issues"]), "best_tokens": baseline, "best_round": 0,
         "trials": [], "changes": list(original.get("trial_changes", [])),
         "diagnostics": [task.title for task in diagnose(original, events)],
@@ -264,6 +331,7 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             if frozen:
                 trace.emit("Оптимизатор", "Использована исходная выдача поиска", токены_поиска=reused)
             started = budget.used
+            call_start = len(budget.calls)
             lost_before = budget.lost_requests
             state = await invoke_graph(
                 flow.workflow, {**pinned, **frozen, "trial_changes": changes},
@@ -273,24 +341,30 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             # Compare full analysis costs. Only new calls count towards the actual budget.
             charged = budget.used - started if budget.lost_requests == lost_before else None
             tokens = charged + reused if charged is not None else None
+            measured, _, first = analysis_cost(budget.calls[call_start:], reused)
+            if measured != tokens:
+                first = None
             if original.get("eval_result"):
                 state["eval_result"] = vacancy_evals.grade(state["draft"]["matches"])
             losses = evidence_losses(
                 best["draft"]["matches"], state["draft"]["matches"], original["criteria"], original["facts"],
             )
-            accepted, reason = await compare(best, state, summary["best_tokens"], tokens, losses=losses)
+            accepted, reason = await compare(
+                best, state, summary["best_tokens"], tokens, losses=losses,
+                first_before=summary.get("best_first_pass"), first_after=first,
+            )
             if budget.incomplete:
                 budget.check()
             trial = {
                 "number": number, "choice": proposal.choice, "label": label, "hypothesis": proposal.reason,
-                "charged_tokens": charged, "reused_search_tokens": reused,
+                "charged_tokens": charged, "reused_search_tokens": reused, "first_pass_tokens": first,
                 "tokens": tokens, "issues": len(state["issues"]), "accepted": accepted,
                 "reason": reason, "parent": summary["best_round"], "losses": losses,
             }
             summary["trials"].append(trial)
             if accepted:
                 best = state
-                summary.update(best_round=number, best_tokens=tokens, changes=changes)
+                summary.update(best_round=number, best_tokens=tokens, best_first_pass=first, changes=changes)
                 misses = 0
             else:
                 misses += 1
