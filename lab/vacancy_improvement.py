@@ -111,6 +111,59 @@ def mixed_stack_diagnosis(criteria, matches):
     return None
 
 
+def unused_search_retry(matches, events):
+    grades = {}
+    for position, event in enumerate(events):
+        if event["message"] != "Проверена релевантность выдачи":
+            continue
+        details = event.get("details", {})
+        number = details.get("раунд")
+        candidates = details.get("факты_по_требованиям")
+        if number in (1, 2) and isinstance(candidates, list):
+            grades[number] = (position, candidates)
+    if grades.keys() != {1, 2}:
+        return None
+
+    start, first = grades[1]
+    stop, second = grades[2]
+    if start >= stop or not first or len(first) != len(second) or matches.keys() != set(range(1, len(first) + 1)):
+        return None
+    first_pool = {fact_id for candidates in first for fact_id in candidates}
+    for index, match in matches.items():
+        used = set(match["facts"])
+        added_for_criterion = set(second[index - 1]).difference(first[index - 1])
+        if not used <= first_pool or used & added_for_criterion:
+            return None
+
+    schema = None
+    tokens = {}
+    metered = {"QueryRewrite", "RetrievalGrades"}
+    for event in events[start + 1:stop]:
+        details = event.get("details", {})
+        if event["message"] == "Запрашиваем модель":
+            schema = details.get("схема")
+        elif event["message"] == "Расход токенов" and schema in metered:
+            used = (details.get("входные_токены") or 0) + (details.get("выходные_токены") or 0)
+            if used:
+                tokens[schema] = tokens.get(schema, 0) + used
+    if tokens.keys() != metered:
+        return None
+
+    cost = f"{sum(tokens.values()):,}".replace(",", " ")
+    return Recommendation(
+        "Поиск фактов · Повторный поиск без новых использованных доказательств",
+        (
+            f"Уточнение запроса и второй грейдинг использовали {cost} токенов.",
+            "Все итоговые факты были доступны автору после первого раунда, включая выдачу по другим требованиям.",
+            "Повтор не добавил ни одной использованной связки между требованием и фактом в выдачу.",
+        ),
+        "На зафиксированных требованиях и снимке профиля сравнить проверку с одним раундом поиска "
+        "и с текущим уточнением. Сравнить итоговые подтверждения, пропуски и расход токенов.",
+        "На этом примере сохраняются подтверждённые атомы, связи требований с фактами и статусы. "
+        "Контрольный пример, где повтор приносит используемый факт, сохраняет это подтверждение.",
+    )
+
+
 def diagnose(report, events=()):
     matches = {match["index"]: match for match in report["draft"]["matches"]}
     source_errors = []
@@ -167,6 +220,8 @@ def diagnose(report, events=()):
 
     tasks = []
     if task := mixed_stack_diagnosis(report.get("criteria", []), matches):
+        tasks.append(task)
+    if task := unused_search_retry(matches, events):
         tasks.append(task)
     if report.get("review_failed"):
         tasks.append(review_failure(events))

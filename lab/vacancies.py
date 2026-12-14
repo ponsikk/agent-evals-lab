@@ -387,7 +387,8 @@ def load_run_events(key):
 @router.get("/{key}")
 def report(request: Request, key: str):
     saved = get(key)
-    events = load_run_events(key) if saved.get("review_failed") else ()
+    needs_events = saved.get("review_failed") or saved.get("search_attempts", 0) >= 2
+    events = load_run_events(key) if needs_events else ()
     return templates.TemplateResponse(
         request=request, name="vacancy_report.html",
         context={

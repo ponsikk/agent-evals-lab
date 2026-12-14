@@ -197,6 +197,56 @@ class VacancyImprovement(unittest.TestCase):
         self.assertIn("Доработай агента вакансий", task.text)
         self.assertIn("Проверить оценку требования 1.", task.text)
 
+    def test_search_retry_task_uses_cost_and_evidence_per_requirement(self):
+        base = {
+            "title": "Учебная вакансия", "mode": "live", "language": "ru",
+            "issues": [], "criteria": ["Python", "Поддержка"], "search_attempts": 2,
+            "facts": {"F1": "Разрабатывал тестовый сервис.", "F2": "Поддерживал сервис."},
+        }
+        first = [["F1"], []]
+        for key, second, second_match_facts, expected_task in (
+            ("unused-retry", [["F1"], ["F1"]], [], True),
+            ("used-from-other-criterion", [["F1"], []], ["F1"], True),
+            ("new-link", [["F1"], ["F1"]], ["F1"], False),
+            ("new-fact", [["F1", "F2"], []], ["F2"], False),
+        ):
+            with self.subTest(key=key):
+                report = {**base, "id": key, "draft": {
+                    "resume": "Учебный профиль", "letter": "Учебное письмо", "matches": [
+                        {"index": 1, "status": "matched", "facts": ["F1"], "explanation": ""},
+                        {"index": 2, "status": "matched" if second_match_facts else "gap",
+                         "facts": second_match_facts, "explanation": ""},
+                    ],
+                }}
+                with (
+                    tempfile.TemporaryDirectory() as directory,
+                    patch.dict(os.environ, {
+                        "LAB_DB": str(Path(directory) / "reports.db"),
+                        "ACTIVITY_DB": str(Path(directory) / "events.db"),
+                    }),
+                    TestClient(web.app) as client,
+                ):
+                    vacancies.persist_report(report)
+                    activity.begin(key, "Учебная вакансия", kind="vacancy")
+                    activity.emit(key, "Python", "Проверена релевантность выдачи",
+                                  details={"раунд": 1, "факты_по_требованиям": first})
+                    for schema, count in (("QueryRewrite", 1000), ("RetrievalGrades", 240)):
+                        activity.emit(key, "Модель", "Запрашиваем модель", details={"схема": schema})
+                        activity.emit(key, "Модель", "Расход токенов", details={"входные_токены": count})
+                    activity.emit(key, "Python", "Проверена релевантность выдачи",
+                                  details={"раунд": 2, "факты_по_требованиям": second})
+                    activity.emit(key, "Модель", "Запрашиваем модель", details={"схема": "AtomicDraft"})
+                    activity.emit(key, "Модель", "Расход токенов", details={"входные_токены": 9999})
+                    page = client.get(f"/vacancies/{key}")
+                    prompt = client.post(f"/vacancies/{key}/improvement")
+                for output in (page, prompt):
+                    self.assertEqual(output.status_code, 200)
+                    if not expected_task:
+                        self.assertNotIn("Повторный поиск без новых использованных доказательств", output.text)
+                    else:
+                        self.assertIn("Повторный поиск без новых использованных доказательств", output.text)
+                        self.assertIn("1 240 токенов", output.text)
+
     def test_failed_journal_has_a_prompt_without_a_saved_report(self):
         with (
             tempfile.TemporaryDirectory() as directory,
