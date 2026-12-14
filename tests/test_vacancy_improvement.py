@@ -160,7 +160,7 @@ class VacancyImprovement(unittest.TestCase):
                 match["sub_checks"] = [{"check": alternative}]
                 self.assertEqual(diagnose({**report, "criteria": [alternative]}), [])
 
-    def test_clean_run_exports_diagnostics_until_an_observation_is_added(self):
+    def test_clean_run_always_exports_prompt_with_optional_observation(self):
         report = {
             "id": "clean-export", "title": "Учебная вакансия", "mode": "live", "language": "ru",
             "review_history": [["В первом объяснении клиентскую разработку приняли за серверную."], []],
@@ -183,16 +183,16 @@ class VacancyImprovement(unittest.TestCase):
             preview = client.get(path)
             diagnostics = client.post(path, data={"feedback": "   "})
             task = client.post(path, data={"feedback": "Проверить оценку требования 1."})
-        self.assertIn("Скачать диагностику", report_page.text)
+        self.assertIn("Скачать задачу для Codex", report_page.text)
         for output in (preview, diagnostics):
             self.assertEqual(output.status_code, 200)
-            self.assertIn("Задача для Codex не сформирована", output.text)
+            self.assertIn("Проверь качество и расход токенов", output.text)
             self.assertIn("Требование 1: matched, факты: F1", output.text)
             self.assertIn("Замечания до доработки", output.text)
             self.assertIn("В первом объяснении клиентскую разработку приняли за серверную.", output.text)
             self.assertIn("Открытых замечаний нет.", output.text)
             self.assertNotIn("Доработай агента вакансий", output.text)
-        self.assertTrue(diagnostics.text.startswith("# Диагностика прогона"))
+        self.assertTrue(diagnostics.text.startswith("# Задача для Codex"))
         self.assertTrue(task.text.startswith("# Задача для Codex"))
         self.assertIn("Доработай агента вакансий", task.text)
         self.assertIn("Проверить оценку требования 1.", task.text)

@@ -10,6 +10,11 @@
 <div class="live-head"><i class="pulse" aria-hidden="true"></i><h2 id="current" role="status">Подключение к журналу…</h2></div>
 {% if vacancy %}
 <p id="token-total" hidden></p>
+{% if series %}
+<form id="stop-series" method="post" action="/vacancies/{{ key }}/stop">
+<button type="submit" {% if series[1].stopped %}disabled{% endif %}>{{ 'Останавливаем…' if series[1].stopped else 'Остановить серию' }}</button>
+</form>
+{% endif %}
 <div class="actions">
 <a id="report-link" href="/vacancies/{{ key }}" {% if run_status != 'done' %}hidden{% endif %}>Открыть результат проверки →</a>
 <a id="codex-prompt-link" href="/vacancies/{{ key }}/improvement" {% if run_status == 'running' %}hidden{% endif %}>Открыть промпт для Codex →</a>

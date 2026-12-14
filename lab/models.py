@@ -19,7 +19,7 @@ def model_actor(role):
     return f"LangChain · {provider} · {os.getenv(role + '_MODEL', role)}"
 
 
-def chat(role: str, *, max_tokens: int | None = None):
+def chat(role: str, *, max_tokens: int | None = None, max_retries: int = 1):
     if not os.getenv("MODEL_API_KEY") or not os.getenv(role + "_MODEL"):
         raise ValueError(f"Для Live заполните MODEL_API_KEY и {role}_MODEL.")
     return ChatOpenAI(
@@ -27,7 +27,7 @@ def chat(role: str, *, max_tokens: int | None = None):
         api_key=os.environ["MODEL_API_KEY"],
         base_url=os.getenv("MODEL_BASE_URL", "https://openrouter.ai/api/v1"),
         timeout=60,
-        max_retries=1,
+        max_retries=max_retries,
         temperature=0,
         max_tokens=max_tokens,
     )

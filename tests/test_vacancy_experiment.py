@@ -1,0 +1,268 @@
+"""Exercise the paid-series entry point with local, metered model responses."""
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+from openai import APIConnectionError
+
+from lab import activity, vacancies, web
+from lab.vacancy_agentic_search import CriterionGrade, RetrievalGrades
+from lab.vacancy_atoms import AtomicDraft, AtomicMatch, SubCheck
+from lab.vacancy_experiment import CHANGES, Comparison, Proposal, regression
+from lab.vacancy_review import Audit
+
+
+def reply(result, tokens=20):
+    raw = AIMessage(content="", usage_metadata={
+        "input_tokens": tokens - 2, "output_tokens": 2, "total_tokens": tokens,
+    } if tokens else None)
+    return {"raw": raw, "parsed": result, "parsing_error": None}
+
+
+def attempt(choice, usefulness="same", *, proof=True):
+    return [
+        reply(Proposal(choice=choice, reason="Проверить точность формулировок.")),
+        reply(RetrievalGrades(grades=[
+            CriterionGrade(index=1, relevant_fact_ids=["F1"], sufficient=True)
+        ])),
+        reply(AtomicDraft(
+            matches=[AtomicMatch(
+                index=1, sub_checks=[SubCheck(check="Python", status="confirmed", fact_id="F1")],
+                explanation="Подтверждено",
+            )],
+            resume="Разрабатываю на Python", letter=f"Опыт Python · {choice}",
+        )),
+        reply(Audit(issues=[])),
+        reply(Comparison(
+            grounded=proof, preserves_evidence=True, usefulness=usefulness, reason="Сравнение завершено."
+        )),
+    ]
+
+
+class VacancyExperiment(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {
+            "LAB_DB": str(Path(tmp) / "reports.db"), "ACTIVITY_DB": str(Path(tmp) / "events.db"),
+            "MODEL_API_KEY": "mock", "WRITER_MODEL": "writer", "REVIEWER_MODEL": "reviewer",
+        }))
+        self.client = self.enterContext(TestClient(web.app))
+        self.model = Mock()
+        self.invoke = AsyncMock()
+        self.model.with_structured_output.return_value.ainvoke = self.invoke
+        self.enterContext(patch("lab.vacancy_flow.chat", return_value=self.model))
+        self.search = self.enterContext(patch(
+            "lab.vacancy_flow.call_search", new_callable=AsyncMock,
+            return_value=[{"vector": ["F1"], "graph": {}, "fused": ["F1"]}],
+        ))
+        self.base = {
+            "id": "base", "mode": "live", "language": "ru", "title": "Инженер",
+            "text": "Нужен Python", "criteria": ["Python"], "criterion_sub_checks": [["Python"]],
+            "facts": {"F1": "Разрабатываю на Python"}, "fact_snapshot": "fixed", "ranked": [["F1"]],
+            "draft": {"matches": [{
+                "index": 1, "status": "matched", "facts": ["F1"], "explanation": "",
+                "sub_checks": [{"check": "Python", "status": "confirmed", "fact_id": "F1"}],
+            }], "resume": "Был опыт Python", "letter": "Добрый день"},
+            "issues": [],
+        }
+        vacancies.persist_report(self.base)
+        activity.begin("base", "Инженер", kind="vacancy")
+        for schema, count in (("Criteria", 900), ("AtomicDraft", 100)):
+            activity.emit("base", "Модель", "Запрашиваем модель", details={"схема": schema})
+            activity.emit("base", "Модель", "Расход токенов", details={
+                "входные_токены": count - 5, "выходные_токены": 5,
+            })
+        activity.emit("base", "Стенд", "Готово", "done")
+
+    def series(self, **options):
+        response = self.client.post("/vacancies/base/experiment", data=options, follow_redirects=False)
+        self.assertEqual(response.status_code, 303, response.text)
+        key = response.headers["location"].split("/")[-1]
+        self.assertEqual(activity.status(key), "done")
+        self.assertFalse(vacancies.active_series)
+        return vacancies.get(key)
+
+    def test_reuses_graph_and_stops_after_three_rejections(self):
+        self.invoke.side_effect = [
+            *attempt("brief_reasons"),
+            *attempt("letter", "better", proof=False),
+            *attempt("priorities", "worse"),
+            *attempt("experience"),
+        ]
+        self.assertIn("Запустить серию", self.client.get("/vacancies/base").text)
+        result = self.series()
+        summary = result["experiment"]
+        self.assertEqual(summary["best_round"], 1, summary)
+        self.assertEqual(summary["baseline_tokens"], 100)
+        self.assertEqual(summary["best_tokens"], 60)
+        self.assertEqual(summary["used"], 400)
+        self.assertEqual(summary["changes"], ["brief_reasons"])
+        self.assertIn("Три попытки", summary["stop"])
+        self.assertEqual(self.search.await_count, 4)
+        self.assertEqual(self.search.await_args.args[0], "fixed")
+        self.assertEqual(vacancies.get("base")["draft"], self.base["draft"])
+        self.assertIn("Объясни каждый атом", self.invoke.await_args_list[2].args[0][0][1])
+        self.assertNotIn(CHANGES["letter"], self.invoke.await_args_list[12].args[0][0][1])
+        path = "/vacancies/" + result["id"]
+        self.assertIn("Итоговый промпт", self.client.get(path).text)
+        prompt = self.client.post(path + "/improvement").text
+        self.assertIn("100 → 60", prompt)
+        self.assertIn("отклонено", prompt)
+        self.assertIn("brief_reasons", prompt)
+        self.assertNotIn("Разрабатываю на Python", prompt)
+        self.assertEqual(self.client.get(path + "/export/letter").status_code, 409)
+
+    def test_ten_trials_and_limits(self):
+        for limit in (0, 11):
+            response = self.client.post("/vacancies/base/experiment", data={"trials": limit})
+            self.assertEqual(response.status_code, 422)
+        self.invoke.side_effect = [
+            response for choice in CHANGES if choice != "single_search"
+            for response in attempt(choice, "better")
+        ]
+        result = self.series(trials=10)
+        self.assertEqual(len(result["experiment"]["trials"]), 10, result["experiment"])
+        self.assertEqual(self.invoke.await_count, 50)
+        audit = self.invoke.await_args_list[3].args[0][1][1]
+        self.assertNotIn('"proposal_fact": ""', audit)
+        self.assertIn('"fact_id": "F1"', audit)
+
+    def test_stop_on_budget_or_unknown_usage(self):
+        self.invoke.side_effect = attempt("letter")
+        result = self.series(budget=40)
+        self.assertEqual(self.invoke.await_count, 2)
+        self.assertIn("порог", result["experiment"]["stop"])
+        self.assertEqual(result["draft"], self.base["draft"])
+        self.invoke.side_effect = [reply(Proposal(choice="role", reason="Проверка"), tokens=None)]
+        result = self.series()
+        self.assertTrue(result["experiment"]["incomplete"])
+        self.assertEqual(self.invoke.await_count, 3)
+
+    def test_single_active_series_and_stop_during_model_call(self):
+        async def exercise():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def answer(messages):
+                started.set()
+                await release.wait()
+                return reply(Proposal(choice="role", reason="Сверка ролей"))
+
+            self.invoke.side_effect = answer
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url="http://test") as client:
+                first = asyncio.create_task(client.post("/vacancies/base/experiment"))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    duplicate = await asyncio.wait_for(client.post("/vacancies/base/experiment"), timeout=5)
+                    key = duplicate.headers["location"].split("/")[-1]
+                    self.assertIn("Остановить серию", (await client.get(duplicate.headers["location"])).text)
+                    self.assertEqual((await client.post(f"/vacancies/{key}/stop")).status_code, 303)
+                finally:
+                    release.set()
+                    initial = await first
+                self.assertEqual(initial.headers["location"], duplicate.headers["location"])
+                self.assertEqual(self.invoke.await_count, 1)
+                self.assertIn("пользователем", vacancies.get(key)["experiment"]["stop"])
+
+        asyncio.run(exercise())
+
+    def test_error_keeps_the_last_accepted_version(self):
+        self.invoke.side_effect = [*attempt("letter"), RuntimeError("mock failure")]
+        result = self.series()
+        self.assertEqual(result["experiment"]["best_round"], 1)
+        self.assertIn("RuntimeError", result["experiment"]["stop"])
+        self.assertIn("letter", result["draft"]["letter"])
+
+    def test_connection_retry_only_repeats_the_failed_request(self):
+        disconnected = APIConnectionError(request=httpx.Request("POST", "https://example.test/"))
+        self.invoke.side_effect = [disconnected, *attempt("role")]
+        with patch("lab.vacancy_flow.CONNECTION_RETRY_DELAYS", (0, 0)):
+            result = self.series(trials=1)
+        summary = result["experiment"]
+        self.assertEqual(summary["best_round"], 1, summary)
+        self.assertEqual(summary["used"], 100)
+        self.assertTrue(summary["incomplete"])
+        self.assertEqual(self.invoke.await_args_list[0], self.invoke.await_args_list[1])
+        self.assertEqual(self.search.await_count, 1)
+        self.assertEqual(self.invoke.await_count, 6)
+
+    def test_retry_during_analysis_cannot_claim_token_savings(self):
+        replies = attempt("letter")
+        replies.insert(2, APIConnectionError(request=httpx.Request("POST", "https://example.test/")))
+        self.invoke.side_effect = replies
+        with patch("lab.vacancy_flow.CONNECTION_RETRY_DELAYS", (0, 0)):
+            result = self.series(trials=1)
+        summary = result["experiment"]
+        self.assertEqual(summary["best_round"], 0)
+        self.assertIsNone(summary["trials"][0]["tokens"])
+        self.assertTrue(summary["incomplete"])
+
+    def test_interruption_and_resume_from_legacy_report(self):
+        failures = [APIConnectionError(request=httpx.Request("POST", "https://example.test/")) for _ in range(3)]
+        self.invoke.side_effect = [*attempt("role"), *attempt("letter"), *failures]
+        with patch("lab.vacancy_flow.CONNECTION_RETRY_DELAYS", (0, 0)):
+            result = self.series(budget=500)
+        summary = result["experiment"]
+        self.assertEqual(summary["interruption"], "connection")
+        self.assertEqual(summary["used"], 200)
+        self.assertEqual(summary["best_round"], 1)
+        events = vacancies.load_run_events(result["id"])
+        self.assertEqual(sum(e["message"] == summary["stop"] for e in events), 1)
+        self.assertEqual(sum("повтор запроса" in e["message"] for e in events), 2)
+        self.assertIn("Продолжить с попытки 3", self.client.get("/vacancies/" + result["id"]).text)
+
+        del summary["interruption"]
+        summary["stop"] = "Серия прервана из-за ошибки OpenAIConnectionError."
+        vacancies.persist_report({**result, "id": "old"})
+        self.assertIn("Продолжить с попытки 3", self.client.get("/vacancies/old").text)
+        self.invoke.reset_mock()
+        self.invoke.side_effect = [*attempt("experience"), *attempt("priorities")]
+        response = self.client.post("/vacancies/old/experiment", data={
+            "resume": "true", "trials": 1, "budget": 100000,
+        }, follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        key = response.headers["location"].split("/")[-1]
+        resumed = vacancies.get(key)
+        updated = resumed["experiment"]
+        self.assertEqual(updated["limit"], 10)
+        self.assertEqual(updated["budget"], 500)
+        self.assertEqual(updated["used"], 400)
+        self.assertTrue(updated["incomplete"])
+        self.assertEqual(updated["best_round"], 1)
+        self.assertEqual(updated["trials"][:2], summary["trials"])
+        self.assertEqual([t["number"] for t in updated["trials"]], [1, 2, 3, 4])
+        self.assertIn("Три попытки", updated["stop"])
+        self.assertEqual(resumed["draft"], result["draft"])
+        proposal = json.loads(self.invoke.await_args_list[0].args[0][1][1])
+        self.assertNotIn("role", proposal["available"])
+        self.assertNotIn("letter", proposal["available"])
+        self.assertEqual(proposal["current"], ["role"])
+        self.assertIn("№3 от №1", self.client.get("/vacancies/" + key + "/improvement").text)
+        self.assertIn("Открыть продолжение", self.client.get("/vacancies/old").text)
+        repeat = self.client.post("/vacancies/old/experiment", data={"resume": "true"}, follow_redirects=False)
+        self.assertEqual(repeat.headers["location"], "/vacancies/" + key)
+        self.assertEqual(self.invoke.await_count, 10)
+        self.assertEqual(vacancies.get("old")["experiment"], summary)
+
+    def test_no_evidence_loss(self):
+        empty = {**self.base, "draft": {"matches": [{"index": 1, "status": "gap", "facts": []}]}}
+        self.assertIsNotNone(regression(self.base, empty))
+
+    def test_manual_failure_keeps_journal_and_prompt(self):
+        with patch("lab.vacancies.invoke_graph", side_effect=ValueError("mock")):
+            response = self.client.post(
+                "/vacancies/analyze", data={"mode": "live", "text": "Python", "facts": "Python"},
+                headers={"accept": "text/html"}, follow_redirects=False,
+            )
+        self.assertEqual(response.status_code, 303)
+        key = response.headers["location"].split("/")[-1]
+        self.assertEqual(activity.status(key), "failed")
+        self.assertIn("ValueError", self.client.post(f"/vacancies/{key}/improvement").text)

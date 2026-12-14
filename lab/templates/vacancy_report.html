@@ -2,8 +2,8 @@
 <a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
 <form method="post" action="/vacancies/{{ s.id }}/improvement" class="codex-task">
 <div class="actions">
-<a href="/vacancies/{{ s.id }}/improvement">{{ 'Открыть промпт для Codex' if improvements else 'Открыть диагностику' }} →</a>
-<button type="submit">{{ 'Скачать задачу для Codex' if improvements else 'Скачать диагностику' }}</button>
+<a href="/vacancies/{{ s.id }}/improvement">Открыть промпт для Codex →</a>
+<button type="submit">Скачать задачу для Codex</button>
 {% if has_activity %}<a href="/vacancies/activity/{{ s.id }}">Открыть подробный журнал проверки →</a>{% endif %}
 </div>
 <details>
@@ -12,6 +12,8 @@
 <textarea id="codex-feedback" name="feedback" maxlength="2000" rows="3"></textarea>
 </details>
 </form>
+{% if s.experiment or can_run %}{% include "vacancy_experiment.html" %}{% endif %}
+{% if improvements or not s.experiment %}
 <section id="codex-improvements">
 <h2>{{ improvement_title }}</h2>
 {% for task in improvements %}
@@ -25,6 +27,7 @@
 <p>{{ no_improvements }}</p>
 {% endfor %}
 </section>
+{% endif %}
 {% if s.application_action %}
 {% set action = s.application_action %}
 <section><h2>Следующий шаг</h2>
@@ -101,7 +104,7 @@
 <ol>{% for step in s.execution_steps %}<li>{{ node_names[step.node] }} · {{ step.duration_ms }} мс</li>{% endfor %}</ol>
 </details>
 {% endif %}
-{% if s.previous_report %}<p><a href="/vacancies/{{ s.previous_report }}">Открыть предыдущую версию</a></p>{% endif %}
+{% if s.previous_report and not s.experiment %}<p><a href="/vacancies/{{ s.previous_report }}">Открыть предыдущую версию</a></p>{% endif %}
 {% if s.review_history %}<details><summary>Проверки агента · {{ s.review_history|length }}</summary>
 {% for issues in s.review_history %}<p>Проверка {{ loop.index }} · замечаний {{ issues|length }}</p><ul>{% for issue in issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endfor %}
 {% if s.revision_stopped %}<p>{{ s.revision_stop_reason or 'Автоматическая доработка оставила замечания открытыми.' }}</p>{% endif %}

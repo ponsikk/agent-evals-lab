@@ -3,23 +3,59 @@
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from time import perf_counter
 
 from . import activity
 
 current_run = ContextVar("vacancy_run", default=None)
+current_budget = ContextVar("vacancy_budget", default=None)
 RATE_LIMIT_SOURCES = {
     "openrouter_free_tier_per_minute": "лимит OpenRouter на бесплатные модели",
     "upstream_provider_shared_pool": "общий лимит провайдера модели",
 }
 
 
+class ExperimentStopped(Exception):
+    """Stop the series before sending another request."""
+
+
+class ConnectionInterrupted(ExperimentStopped):
+    """Model connection failed after the last retry."""
+
+
+@dataclass
+class Budget:
+    limit: int
+    used: int = 0
+    incomplete: bool = False
+    stopped: bool = False
+    lost_requests: int = 0
+
+    def check(self):
+        if self.stopped:
+            raise ExperimentStopped("Серия остановлена пользователем.")
+        if self.incomplete:
+            raise ExperimentStopped("Модель не сообщила полный расход токенов.")
+        if self.used >= self.limit:
+            raise ExperimentStopped("Достигнут порог токенов.")
+
+    def record(self, usage):
+        inputs = usage.get("input_tokens")
+        outputs = usage.get("output_tokens")
+        if inputs is None or outputs is None or not (inputs or outputs):
+            self.incomplete = True
+        self.used += (inputs or 0) + (outputs or 0)
+
+
 @contextmanager
-def observe(key):
+def observe(key, budget=None):
     token = current_run.set(key)
+    budget_token = current_budget.set(budget)
     try:
         yield
     finally:
+        current_budget.reset(budget_token)
         current_run.reset(token)
 
 
@@ -29,6 +65,8 @@ def emit(actor, message, **details):
 
 def failure(exc):
     details = {"тип": type(exc).__name__}
+    if exc.__cause__:
+        details["причина"] = type(exc.__cause__).__name__
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         details["HTTP"] = status

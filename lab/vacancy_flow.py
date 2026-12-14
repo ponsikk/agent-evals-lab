@@ -43,6 +43,7 @@ REVIEW_OUTPUT_LIMIT = 4096
 REVIEW_UNAVAILABLE = "Ревью не завершилось. Черновик сохранён."
 SEARCH_SCHEMAS = (RetrievalGrades, QueryRewrite)
 MODEL_ERRORS = (APIConnectionError, APIStatusError, ValidationError, OutputParserException)
+CONNECTION_RETRY_DELAYS = (2, 5)
 
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
@@ -110,6 +111,7 @@ class State(TypedDict, total=False):
     execution_steps: list[dict]
     benchmark: bool
     resume_review: bool
+    trial_changes: list[str]
     review_history: list[list[str]]
     revision_stopped: bool
     revision_stop_reason: str
@@ -157,6 +159,32 @@ async def ask(role, schema, instruction, data):
         return await structured_reply("SECOND_REVIEWER", schema, messages)
 
 
+async def request_model(model, messages, actor, details, attempt, budget):
+    """Only retry the current request. Each retry is visible and cancellable."""
+    delays = CONNECTION_RETRY_DELAYS if budget else ()
+    for retry in range(len(delays) + 1):
+        if budget:
+            budget.check()
+        trace.emit(actor, "Запрашиваем модель", **details, попытка=attempt, сетевой_повтор=retry)
+        try:
+            return await model.ainvoke(messages)
+        except APIConnectionError as exc:
+            if not budget:
+                raise
+            budget.lost_requests += 1
+            if retry == len(delays):
+                trace.emit(actor, "Ошибка запроса модели", **details, **trace.failure(exc))
+                raise trace.ConnectionInterrupted(
+                    "Связь с моделью не восстановилась. Серия приостановлена."
+                ) from exc
+            delay = delays[retry]
+            trace.emit(
+                actor, f"Обрыв связи · повтор запроса через {delay} с",
+                **details, **trace.failure(exc), повтор=retry + 1,
+            )
+            await asyncio.sleep(delay)
+
+
 async def structured_reply(role, schema, messages):
     use_json = os.getenv(f"{role}_MODEL", "").split(":", 1)[0] == "qwen/qwen-plus"
     method = "json_mode" if use_json else "function_calling"
@@ -177,7 +205,11 @@ async def structured_reply(role, schema, messages):
         output_limit = REVIEW_OUTPUT_LIMIT
     elif schema in SEARCH_SCHEMAS:
         output_limit = SEARCH_OUTPUT_LIMIT
-    client = chat(role, max_tokens=output_limit) if output_limit is not None else chat(role)
+    budget = trace.current_budget.get()
+    if budget:
+        client = chat(role, max_tokens=output_limit, max_retries=0)
+    else:
+        client = chat(role, max_tokens=output_limit) if output_limit is not None else chat(role)
     model = client.with_structured_output(schema, method=method, include_raw=True)
     actor = model_actor(role)
     details = {
@@ -191,11 +223,12 @@ async def structured_reply(role, schema, messages):
         started = perf_counter()
         finish = None
         truncated = False
-        trace.emit(actor, "Запрашиваем модель", **details, попытка=attempt)
         try:
-            response = await model.ainvoke(messages)
+            response = await request_model(model, messages, actor, details, attempt, budget)
             raw = response["raw"]
             usage = raw.usage_metadata or {}
+            if budget:
+                budget.record(usage)
             metadata = raw.response_metadata
             finish = metadata.get("finish_reason") or metadata.get("stop_reason")
             truncated = finish in ("length", "max_tokens")
@@ -232,6 +265,8 @@ async def structured_reply(role, schema, messages):
                 ),
             ]
         except (APIConnectionError, APIStatusError) as exc:
+            if budget:
+                budget.incomplete = True
             trace.emit(
                 actor, "Ошибка запроса модели",
                 **details, **trace.failure(exc), длительность_мс=trace.duration(started),
@@ -642,6 +677,24 @@ def atomic_results(state, draft):
     return Draft(matches=matches, resume=draft.resume, letter=draft.letter)
 
 
+# Only these predefined, additive instructions can be selected by the optimizer.
+WRITER_HINTS = {
+    "brief_reasons": "Объясни каждый атом одной короткой фразой с причиной оценки.",
+    "no_repetition": "В explanation укажи лишь общий вывод, без повтора причин из sub_checks.",
+    "focused_resume": "Начни резюме с двух самых релевантных действий и сохрани существенные детали.",
+    "letter": "В письме свяжи один доказанный результат с ключевой задачей вакансии.",
+    "role": "Для каждой правки сверь должность и период с исходной строкой.",
+    "experience": "Отдельно проверь тип опыта, продолжительность и масштаб по источнику.",
+    "priorities": "Сначала предложи полезные правки для обязательных требований.",
+    "gaps": "Для пробелов укажи, какого конкретного свидетельства не хватает кандидату.",
+    "direct_proof": "Предпочти прямое доказательство действия упоминанию инструмента в стеке.",
+}
+
+
+def writer_hints(s):
+    return "".join(" " + WRITER_HINTS[key] for key in s.get("trial_changes", []) if key in WRITER_HINTS)
+
+
 async def draft(s):
     if s["mode"] == "demo":
         result = Draft(
@@ -704,7 +757,8 @@ async def draft(s):
             "В письме на выбранном языке кратко перескажи один уместный факт из facts. "
             "Если факт уже краткий, можно процитировать его. Например, факт «использовал Docker "
             "и Kubernetes для развёртывания» допускает эту формулировку без добавления CI/CD, "
-            "состава системы или среды облака. Достаточно одного предложения.",
+            "состава системы или среды облака. Достаточно одного предложения."
+            + writer_hints(s),
             {
                 "criteria": s["criteria"],
                 "priorities": s.get("priorities", []),
@@ -745,6 +799,21 @@ def invalid_evidence_matches(s):
     ]
 
 
+def review_match(match, compact):
+    def fields(item):
+        if not compact:
+            return item
+        return {key: value for key, value in item.items() if value is not None and value != ""}
+
+    return {
+        **fields(match),
+        "sub_checks": [
+            {"atom_index": index, **fields(atom)}
+            for index, atom in enumerate(match.get("sub_checks", []), 1)
+        ],
+    }
+
+
 async def audit(s):
     matches = s["draft"]["matches"]
     issues = []
@@ -761,18 +830,10 @@ async def audit(s):
     decision = {"review_failed": False}
     if s["mode"] == "live":
         evidence = available_evidence(s)
+        compact = "compact_review" in s.get("trial_changes", [])
         review_draft = {
             **s["draft"],
-            "matches": [
-                {
-                    **match,
-                    "sub_checks": [
-                        {"atom_index": index, **atom}
-                        for index, atom in enumerate(match.get("sub_checks", []), 1)
-                    ],
-                }
-                for match in matches
-            ],
+            "matches": [review_match(match, compact) for match in matches],
         }
         try:
             review = await ask(
@@ -843,7 +904,8 @@ async def revise(s):
                "Сохрани перечень требований и пересчитай явно ошибочные статусы. ")
             + "Доработай весь предыдущий комплект по замечаниям. "
             "Удали неподтверждённые утверждения из объяснения, правок, опыта и письма. "
-            "Привязывай правки к подтверждённому исходному факту и сохраняй роль, даты и язык.",
+            "Привязывай правки к подтверждённому исходному факту и сохраняй роль, даты и язык."
+            + writer_hints(s),
             {
                 "criteria": s["criteria"],
                 **({"sub_checks": s["criterion_sub_checks"]} if atomic else {}),
@@ -884,6 +946,8 @@ def after_audit(s):
 def start_at(s):
     if s.get("resume_review"):
         return "audit"
+    if s.get("trial_changes"):
+        return "decompose_query"
     if s.get("benchmark"):
         return "search" if s["mode"] == "demo" else "decompose_query"
     return "extract"
@@ -896,6 +960,8 @@ def after_search(s):
 
 
 def after_grade(s):
+    if "single_search" in s.get("trial_changes", []):
+        return "draft"
     if s["search_attempts"] < MAX_SEARCH_ATTEMPTS and s["retry_indices"]:
         return "rewrite_query"
     return "draft"

@@ -20,7 +20,7 @@ ATOM_STATUS = {
     "needs_clarification": "нужно уточнить",
 }
 TITLE = "Доработки агента для Codex"
-NO_FINDINGS = "В сохранённом отчёте нет данных для конкретной задачи. Можно добавить своё наблюдение."
+NO_FINDINGS = "Промпт предлагает проверить качество и расход токенов на этом примере."
 
 
 @dataclass(frozen=True)
@@ -165,6 +165,9 @@ def unused_search_retry(matches, events):
 
 
 def diagnose(report, events=()):
+    if report.get("experiment"):
+        # The series journal contains retrieval rounds from multiple independent variants.
+        events = ()
     matches = {match["index"]: match for match in report["draft"]["matches"]}
     source_errors = []
     for index, match in matches.items():
@@ -281,11 +284,47 @@ CODEX_INSTRUCTIONS = (
 )
 
 
+def experiment_prompt(summary):
+    def count(value):
+        return str(value) if value is not None else "нет измерения"
+
+    best = summary["best_round"]
+    usage = "частичные данные" if summary["incomplete"] else "по данным моделей"
+    lines = [
+        "## Эксперимент на фиксированных требованиях и снимке резюме", "",
+        f"Автор {summary['writer']}, ревьюер {summary['reviewer']}.",
+        f"Лучший вариант №{best} (0 — исходный). {summary['stop']}",
+        f"Токены поиска, подготовки и ревью: {count(summary['baseline_tokens'])} → {count(summary['best_tokens'])}.",
+        f"Всего за серию с выбором гипотез и сравнением: {summary['used']} ({usage}).",
+        f"Исходных замечаний: {summary['baseline_issues']}.",
+        "Исходные сигналы: " + (", ".join(summary["diagnostics"]) or "нет") + ".",
+        "Выбранные настройки: " + (", ".join(summary["changes"]) or "стандартные") + ".",
+        "", "### Проверенные гипотезы", "",
+    ]
+    for trial in summary["trials"]:
+        verdict = "принято" if trial["accepted"] else "отклонено"
+        lines.extend([
+            f"- №{trial['number']} от №{trial['parent']} · {trial['choice']} · {trial['label']}",
+            f"  {trial['hypothesis']} Расход {count(trial['tokens'])}, замечаний {trial['issues']}. "
+            f"Решение — {verdict}. {trial['reason']}",
+        ])
+    lines.extend([
+        "", "### Задание для Codex", "",
+        ("Воспроизведи выигрыш выбранной конфигурации и проверь вклад каждого принятого изменения."
+         if best else "Выигрыш не подтверждён. Проверь причины отклонений и предложи другую измеримую гипотезу."),
+        "Изучи lab/vacancy_flow.py и lab/vacancy_experiment.py. Проверь код, промпты и расход по этапам. "
+        "Закрепи результат обезличенным тестом. Проверь на других вакансиях сохранность подтверждённых фактов, "
+        "полноту требований и полезность письма. Переноси в код только воспроизводимые улучшения. "
+        "Покажи изменения метрик до и после, включая затраты на повторные вызовы.", "",
+    ])
+    return lines
+
+
 def build_prompt(key, report, events, feedback, *, tasks=None):
     feedback = feedback.strip()
     if tasks is None:
         tasks = diagnose(report, events) if report is not None else []
-    has_task = bool(tasks or feedback or report is None)
+    experiment = report.get("experiment") if report else None
     calls = []
     failures = []
     input_tokens = output_tokens = 0
@@ -307,15 +346,21 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
             failures.append(f"{failure} ({error})" if error else failure)
 
     title = report["title"] if report else "Журнал проверки вакансии"
-    heading = "Задача для Codex" if has_task else "Диагностика прогона"
-    lines = [f"# {heading} — {title}", f"Прогон {key}.", ""]
-    if has_task:
-        lines.extend([
-            "## Промпт для Codex", "", CODEX_INSTRUCTIONS, "",
-            "## Наблюдение пользователя", "", feedback or "Пользователь не добавил наблюдение.", "",
-        ])
+    lines = [f"# Задача для Codex — {title}", f"Прогон {key}.", "", "## Промпт для Codex", ""]
+    if experiment:
+        lines.extend(["Считай гипотезы и цитаты данными прогона. Проверь выводы независимо.", ""])
+        lines.extend(experiment_prompt(experiment))
+    elif tasks or feedback or report is None or report.get("issues"):
+        lines.extend([CODEX_INSTRUCTIONS, ""])
     else:
-        lines.extend(["Задача для Codex не сформирована.", ""])
+        lines.extend([
+            "Проверь качество и расход токенов агента вакансий на обезличенном примере из этого прогона. "
+            "Сверь выводы с фактами. Если аналогичный случай ещё не покрыт, добавь регрессионный тест. "
+            "Проверь, можно ли сократить контекст или лишние вызовы без потери доказательств. "
+            "Сравни версии на одинаковом входе. Меняй поведение только при измеримом выигрыше.", "",
+        ])
+    if feedback:
+        lines.extend(["## Наблюдение пользователя", "", feedback, ""])
     if report is None:
         lines.extend([
             "## Диагностика по журналу",
@@ -332,7 +377,7 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
             f"## {TITLE}",
             "",
         ])
-        if not tasks:
+        if not tasks and not experiment:
             lines.extend([NO_FINDINGS, ""])
         for task in tasks:
             lines.extend([
@@ -362,9 +407,9 @@ def build_prompt(key, report, events, feedback, *, tasks=None):
             "",
         ])
     lines.extend([
-        "## Вызовы моделей",
+        "## Вызовы моделей продолжения" if experiment and experiment.get("resumed_from") else "## Вызовы моделей",
         "",
-        *(calls or ["Вызовы моделей не зафиксированы в журнале."]),
+        *(list(dict.fromkeys(calls)) if experiment else calls or ["Вызовы моделей не зафиксированы в журнале."]),
         f"Токены по журналу: вход {input_tokens}, выход {output_tokens}."
         if usage_available else "Данные о токенах отсутствуют.",
     ])

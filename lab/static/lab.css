@@ -20,3 +20,24 @@ nav{flex-wrap:wrap}#analyze input:not([type=hidden]),input[name=query],input[nam
 .codex-task button { width: auto; margin-top: 0; }
 .codex-task summary { cursor: pointer; }
 .codex-prompt { font-family: ui-monospace, Consolas, monospace; }
+
+.experiment-controls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.experiment-controls label { flex: 1 1 150px; margin: 0; }
+.experiment-controls input {
+  display: block;
+  width: 100%;
+  padding: 11px;
+  margin-top: 6px;
+  font: inherit;
+  background: #101a15;
+  color: inherit;
+  border: 1px solid #52665b;
+  border-radius: 6px;
+}
+.experiment-controls button { width: auto; margin: 0; }

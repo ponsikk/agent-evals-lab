@@ -49,6 +49,7 @@ source.onmessage = (event) => {
   if (item.state !== 'running') {
     source.close();
     panel.classList.add('finished');
+    document.getElementById('stop-series')?.remove();
     if (codex) codex.hidden = false;
     if (item.state === 'done') document.getElementById('report-link').hidden = false;
     else {

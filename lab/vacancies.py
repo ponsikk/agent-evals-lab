@@ -12,7 +12,8 @@ from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Reque
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_facts
+from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_experiment, vacancy_facts
+from .models import ready
 from .observability import invoke_graph
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, invalid_evidence_matches, workflow
 from .vacancy_improvement import NO_FINDINGS, TITLE as IMPROVEMENT_TITLE, build_prompt, diagnose
@@ -22,6 +23,7 @@ from .vacancy_word import LIMIT, apply_edits, open_document
 
 router = APIRouter(prefix="/vacancies")
 templates = Jinja2Templates(directory="lab/templates")
+active_series: dict[str, tuple[str, vacancy_activity.Budget]] = {}
 
 
 def init():
@@ -187,11 +189,20 @@ async def analyze(
     if not text.strip():
         raise HTTPException(422, "Нужно описание вакансии.")
     lines = fact_lines(facts)
+    key = str(uuid4())
+    activity.begin(key, title or "Анализ вакансии", kind="vacancy", message="Создан журнал проверки")
     try:
-        return await analyze_and_save(
-            str(uuid4()), text, lines, mode, language, title, source, ref, action, benchmark
-        )
+        with vacancy_activity.observe(key):
+            response = await analyze_and_save(
+                key, text, lines, mode, language, title, source, ref, action, benchmark
+            )
+    except asyncio.CancelledError:
+        activity.emit(key, "Десктоп", "Проверка остановлена", "cancelled")
+        raise
     except ValueError as exc:
+        activity.emit(key, "Стенд", "Анализ не прошёл проверку", "failed", details=vacancy_activity.failure(exc))
+        if "text/html" in request.headers.get("accept", ""):
+            return RedirectResponse(f"/vacancies/activity/{key}", status_code=303)
         logging.getLogger(__name__).warning(
             "Vacancy validation failed: %s", type(exc).__name__
         )
@@ -206,6 +217,9 @@ async def analyze(
             "Проверьте язык отклика и текст требований: результат анализа не прошёл проверку.",
         ) from exc
     except Exception as exc:
+        activity.emit(key, "Стенд", "Ошибка анализа", "failed", details=vacancy_activity.failure(exc))
+        if "text/html" in request.headers.get("accept", ""):
+            return RedirectResponse(f"/vacancies/activity/{key}", status_code=303)
         logging.getLogger(__name__).warning(
             "Vacancy analysis failed: %s", type(exc).__name__
         )
@@ -218,6 +232,8 @@ async def analyze(
         raise HTTPException(
             502, "Не удалось завершить анализ. Проверьте доступность моделей и Qdrant."
         ) from exc
+    activity.emit(key, "SQLite", "Отчёт сохранён", "done")
+    return response
 
 
 async def background_link(key, ref, lines):
@@ -257,7 +273,7 @@ def show_activity(request: Request, key: str):
         raise HTTPException(404)
     return templates.TemplateResponse(
         request=request, name="activity.html",
-        context={"key": key, "vacancy": True, "run_status": status},
+        context={"key": key, "vacancy": True, "run_status": status, "series": active_series.get(key)},
     )
 
 
@@ -299,10 +315,11 @@ async def analyze_and_save(key, text, lines, mode, language, title, source, ref,
 
 def persist_report(report):
     key = report["id"]
+    history_title = "Самоулучшение · " + report["title"] if report.get("experiment") else report["title"]
     with closing(storage.connect()) as db, db:
         db.execute(
             "INSERT INTO vacancy_reports(id,title,report) VALUES(?,?,?)",
-            (key, report["title"], json.dumps(report, ensure_ascii=False)),
+            (key, history_title, json.dumps(report, ensure_ascii=False)),
         )
     return RedirectResponse(f"/vacancies/{key}", status_code=303)
 
@@ -384,9 +401,19 @@ def load_run_events(key):
     return events
 
 
+def continuation(key):
+    with closing(storage.connect()) as db:
+        row = db.execute(
+            "SELECT id FROM vacancy_reports WHERE json_extract(report, '$.experiment.resumed_from')=? LIMIT 1",
+            (key,),
+        ).fetchone()
+    return row[0] if row else None
+
+
 @router.get("/{key}")
 def report(request: Request, key: str):
     saved = get(key)
+    resumable = vacancy_experiment.can_resume(saved)
     needs_events = saved.get("review_failed") or saved.get("search_attempts", 0) >= 2
     events = load_run_events(key) if needs_events else ()
     return templates.TemplateResponse(
@@ -395,8 +422,82 @@ def report(request: Request, key: str):
             "s": saved, "has_activity": activity.status(key, kind="vacancy") is not None,
             "improvement_title": IMPROVEMENT_TITLE, "improvements": diagnose(saved, events),
             "no_improvements": NO_FINDINGS,
+            "can_run": vacancy_experiment.can_run(saved) and ready(),
+            "can_resume": resumable and ready(),
+            "continuation": continuation(key) if resumable else None,
+            "max_trials": vacancy_experiment.MAX_TRIALS,
+            "default_budget": vacancy_experiment.DEFAULT_BUDGET,
         },
     )
+
+
+@router.post("/{key}/experiment")
+async def start_experiment(
+    key: str,
+    background: BackgroundTasks,
+    resume: Annotated[bool, Form()] = False,
+    trials: Annotated[int, Form(ge=1, le=vacancy_experiment.MAX_TRIALS)] = vacancy_experiment.MAX_TRIALS,
+    budget: Annotated[int, Form(ge=1, le=1000000)] = vacancy_experiment.DEFAULT_BUDGET,
+):
+    original = get(key)
+    checkpoint = None
+    message = f"Самоулучшение · до {trials} попыток, порог {budget} токенов"
+    meter = vacancy_activity.Budget(budget)
+    if resume:
+        if not vacancy_experiment.can_resume(original):
+            raise HTTPException(409, "Продолжение этой серии недоступно.")
+        if saved_id := continuation(key):
+            return RedirectResponse(f"/vacancies/{saved_id}", status_code=303)
+        checkpoint = original
+        original = get(checkpoint["previous_report"])
+        summary = checkpoint["experiment"]
+        trials = summary["limit"]
+        meter = vacancy_activity.Budget(summary["budget"], used=summary["used"])
+        message = (
+            f"Продолжение с попытки {len(summary['trials']) + 1} из {trials} · "
+            f"учтено {meter.used} из {meter.limit} токенов"
+        )
+    if not ready() or not vacancy_experiment.can_run(original):
+        raise HTTPException(409, "Нужен отчёт Live с требованиями, фактами и настроенными моделями.")
+    for existing, (parent, _) in active_series.items():
+        if parent == original["id"]:
+            return RedirectResponse(f"/vacancies/activity/{existing}", status_code=303)
+    run_id = str(uuid4())
+    activity.begin(
+        run_id, "Самоулучшение · " + original["title"], kind="vacancy",
+        message=message,
+    )
+    active_series[run_id] = (original["id"], meter)
+    background.add_task(background_experiment, run_id, original, trials, meter, checkpoint)
+    return RedirectResponse(f"/vacancies/activity/{run_id}", status_code=303)
+
+
+@router.post("/{key}/stop")
+async def stop_experiment(key: str):
+    if series := active_series.get(key):
+        series[1].stopped = True
+        activity.emit(key, "Оптимизатор", "Останавливаем серию после текущего запроса")
+    elif activity.status(key, kind="vacancy") is None:
+        raise HTTPException(404)
+    return RedirectResponse(f"/vacancies/activity/{key}", status_code=303)
+
+
+async def background_experiment(key, original, trials, meter, checkpoint):
+    try:
+        with vacancy_activity.observe(key, meter):
+            events = () if checkpoint else load_run_events(original["id"])
+            result = await vacancy_experiment.run(original, events, trials, meter, checkpoint=checkpoint)
+            persist_report({**result, "id": key})
+        summary = result["experiment"]
+        activity.emit(key, "Оптимизатор", summary["stop"], "done", details=summary.get("error"))
+    except asyncio.CancelledError:
+        activity.emit(key, "Десктоп", "Серия остановлена", "cancelled")
+        raise
+    except Exception as exc:
+        activity.emit(key, "Стенд", "Ошибка серии", "failed", details=vacancy_activity.failure(exc))
+        logging.getLogger(__name__).warning("Experiment %s failed: %s", key, type(exc).__name__)
+    finally:
+        active_series.pop(key, None)
 
 
 @router.post("/{key}/revise")
@@ -431,6 +532,7 @@ async def revise_report(key: str):
             if original.get("eval_result"):
                 report["eval_result"] = vacancy_evals.grade(updated["draft"]["matches"])
             report.pop("approved", None)
+            report.pop("experiment", None)
             response = persist_report(report)
     except asyncio.CancelledError:
         activity.emit(retry_key, "Десктоп", "Повторное ревью остановлено", "cancelled")
@@ -465,7 +567,6 @@ def improvement_context(key, feedback):
     tasks = diagnose(saved, events) if saved is not None else []
     return {
         "key": key, "saved": saved, "feedback": feedback,
-        "has_task": bool(tasks or feedback.strip() or saved is None),
         "prompt": build_prompt(key, saved, events, feedback, tasks=tasks),
     }
 
@@ -487,7 +588,7 @@ def export_improvement(
     context = improvement_context(key, feedback)
     if action == "preview":
         return templates.TemplateResponse(request=request, name="vacancy_improvement.html", context=context)
-    filename = "codex-review.md" if context["has_task"] else "vacancy-diagnostics.md"
+    filename = "codex-review.md"
     return PlainTextResponse(
         context["prompt"],
         media_type="text/markdown",

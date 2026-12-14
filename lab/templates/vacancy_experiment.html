@@ -1,0 +1,46 @@
+<section id="experiment">
+<h2>Самоулучшение</h2>
+{% if s.experiment %}
+{% set series = s.experiment %}
+<p><strong>{{ 'Лучший вариант · попытка ' ~ series.best_round if series.best_round else 'Сохранён исходный вариант' }}</strong>
+· Проверено {{ series.trials|length }} из {{ series.limit }}. {{ series.stop }}</p>
+<p>Токены на анализ без извлечения требований
+{{ series.baseline_tokens if series.baseline_tokens is not none else 'нет данных' }} → {{ series.best_tokens if series.best_tokens is not none else 'нет данных' }}.
+Замечания {{ series.baseline_issues }} → {{ s.issues|length }}.
+<small>Вся серия, включая выбор гипотез и сравнение · {{ series.used }} токенов{% if series.incomplete %} (частичные данные){% endif %}</small></p>
+{% if continuation %}
+<a class="entry" href="/vacancies/{{ continuation }}">Открыть продолжение серии →</a>
+{% elif can_resume %}
+<form method="post" action="/vacancies/{{ s.id }}/experiment" class="codex-task"
+      onsubmit="this.querySelector('button').disabled=true">
+<input type="hidden" name="resume" value="true">
+<button type="submit">Продолжить с попытки {{ series.trials|length + 1 }} · платные вызовы</button>
+<small>Учтено {{ series.used }} из {{ series.budget }} токенов. Расход при обрыве связи неизвестен.</small>
+</form>
+{% endif %}
+{% if series.trials %}
+<div class="scroll">
+<table>
+<thead><tr><th>Попытка</th><th>Изменение</th><th>Токены</th><th>Замечания</th><th>Решение</th></tr></thead>
+<tbody>
+{% for trial in series.trials %}
+<tr><td>{{ trial.number }}</td><td>{{ trial.label }}<small>{{ trial.hypothesis }}</small></td>
+<td>{{ trial.tokens if trial.tokens is not none else 'нет данных' }}</td><td>{{ trial.issues }}</td>
+<td><strong{% if trial.accepted %} class="good"{% endif %}>{{ 'Принято' if trial.accepted else 'Отклонено' }}</strong><small>{{ trial.reason }}</small></td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+<div class="actions"><a href="/vacancies/{{ s.previous_report }}">Исходный отчёт</a>
+<a href="/vacancies/{{ s.id }}/improvement">Итоговый промпт для Codex →</a></div>
+{% elif can_run %}
+<form method="post" action="/vacancies/{{ s.id }}/experiment" class="experiment-controls"
+      onsubmit="this.querySelector('button').disabled=true">
+<label>Попыток <input type="number" name="trials" min="1" max="{{ max_trials }}" value="{{ max_trials }}" required></label>
+<label>Порог токенов <input type="number" name="budget" min="1" max="1000000" value="{{ default_budget }}" required></label>
+<button type="submit">Запустить серию · платные вызовы</button>
+</form>
+<small>Модель проверяет по одному изменению на тех же требованиях и фактах. Остановка после трёх отклонений подряд или при достижении порога. Последний запрос может превысить порог.</small>
+{% endif %}
+</section>
