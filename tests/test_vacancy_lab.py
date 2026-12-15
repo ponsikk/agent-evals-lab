@@ -69,6 +69,47 @@ class Lab(unittest.TestCase):
         with closing(storage.connect()) as db:
             return path, lab.fetch_run(db, path.split("/")[-1])
 
+    def test_curated_copy_keeps_hints_and_manual_confirmation(self):
+        report = fixture()
+        report.update(text="Remote Python Java", criteria=["Remote", "Python"],
+                      search_queries=["where", "Py"], criterion_sub_checks=[["Remote"], ["Python"]],
+                      ranked=[[], ["F1"]], priorities=["required", "required"])
+        report["draft"]["matches"][0]["index"] = 2
+        vacancies.persist_report(report)
+        plan = {"excluded": [{"index": 1, "quote": "Remote", "reason": "Формат работы"}],
+                "added": [{"quote": "Java", "priority": "preferred"}]}
+        with closing(storage.connect()) as db, db:
+            key = versions.dataset(db)[0]["id"]
+            db.execute("INSERT INTO vl_curations(id,plan) VALUES (?,?)", (key, versions.encode(plan)))
+            view = versions.dataset(db)[0]["report"]
+            self.assertEqual(view["criteria"], ["Python", "Java"])
+            self.assertEqual(view["search_queries"], ["Py", "Java"])
+            self.assertEqual(view["priorities"], ["required", "preferred"])
+            self.assertEqual(view["draft"]["matches"][0]["index"], 1)
+            self.assertEqual(view["criterion_sub_checks"], [["Python"], ["Java"]])
+            self.assertEqual(view["ranked"], [["F1"], []])
+            gold = metrics.validate_gold(view, [("matched", ["F1"]), ("matched", ["F2"])])
+            db.execute("UPDATE vl_cases SET gold=?", (versions.encode([
+                dict(row, author="codex", note="Есть опыт") for row in gold]),))
+            self.assertNotIn("Есть опыт", versions.encode(view))
+        url = self.path + "/cases/" + key
+        self.assertIn("Разметка Codex", self.client.get(self.path).text)
+        page = self.client.get(url).text
+        self.assertIn("Есть опыт", page)
+        self.assertIn("Формат работы", page)
+        self.assertIn("Добавлено по тексту вакансии", page)
+        response = self.client.post(url, data={"reviewed": "yes", "revision": 0, "s1": "matched",
+                                               "f1": "F1", "s2": "matched", "f2": "F2"})
+        self.assertIn("Проверен вручную", response.text)
+        with closing(storage.connect()) as db:
+            case = versions.dataset(db)[0]
+            self.assertEqual(case["gold"], gold)
+            self.assertEqual(case["revision"], 1)
+            self.assertEqual(case["plan"], plan)
+            self.assertIn("Remote", db.execute("SELECT report FROM vacancy_reports").fetchone()[0])
+        with self.assertRaises(ValueError):
+            versions.curate(fixture(), {"excluded": [], "added": [{"quote": "Missing", "priority": "required"}]})
+
     def test_dataset_dedup_gold_and_pilot(self):
         self.seed(1)
         vacancies.persist_report({**fixture(), "id": "extra"})

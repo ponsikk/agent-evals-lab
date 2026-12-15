@@ -4,6 +4,12 @@
 <a href="/vacancies/lab#cases">← Лаборатория</a>
 <h1>{{ r.title }}</h1>
 <p>{{ case.split }} · {{ case.id[:12] }} · {{ r.criteria|length }} требований</p>
+{% if case.codex %}<p>Разметка Codex · ожидает ручной проверки</p>{% endif %}
+{% if case.plan.excluded %}
+<details><summary>Исключено из оценки · {{ case.plan.excluded|length }}</summary>
+{% for item in case.plan.excluded %}<p>«{{ item.quote }}» · {{ item.reason }}</p>{% endfor %}
+</details>
+{% endif %}
 <details><summary>Исходный текст вакансии</summary><p class="copy">{{ r.text }}</p></details>
 <p>Сверьте каждое требование с исходными строками резюме. Выберите все факты, необходимые для подтверждения. Для пробела оставьте список пустым.</p>
 {% if case.split == 'test' %}<p>Закрытая выборка. Подсказки прошлых ответов скрыты.</p>{% endif %}
@@ -13,6 +19,10 @@
 {% set gold=case.gold[i-1] if case.gold else {} %}
 <section>
 <h2>{{ i }}. {{ criterion }}</h2>
+{% if case.plan.added and i > (r.criteria|length - case.plan.added|length) %}
+<small>Добавлено по тексту вакансии</small>
+{% endif %}
+{% if gold.note %}<p>Codex · {{ gold.note }}</p>{% endif %}
 {% if case.split != 'test' %}
 {% if criterion in stats.disputed %}<small class="warn">Статус менялся в прошлых прогонах.</small>{% endif %}
 <small>Подсказка модели · {{ hint.status or 'нет' }} · {{ hint.facts|default([])|join(', ') or 'без фактов' }}</small>

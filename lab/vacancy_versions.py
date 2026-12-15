@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from . import vacancy_facts
+from .vacancy_atoms import planned_checks
 
 
 def encode(obj):
@@ -77,6 +78,8 @@ def init(db):
         CREATE TABLE IF NOT EXISTS vl_cases(
             id TEXT PRIMARY KEY, vacancy TEXT NOT NULL, split TEXT NOT NULL,
             source TEXT NOT NULL UNIQUE, gold TEXT, revision INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS vl_curations(
+            id TEXT PRIMARY KEY REFERENCES vl_cases(id), plan TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS vl_versions(
             id TEXT PRIMARY KEY, config TEXT NOT NULL, active INTEGER DEFAULT 0,
             released INTEGER DEFAULT 0, created TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -93,13 +96,58 @@ def init(db):
         register(db, json.loads(raw))
 
 
+def curate(report, plan):
+    """Align a fresh lab copy with verbatim additions and exclusions. Keep source reports intact."""
+    original = report["criteria"]
+    removed = set()
+    for item in plan["excluded"]:
+        index = item["index"]
+        if not 1 <= index <= len(original) or original[index-1] != item["quote"] or index in removed:
+            raise ValueError("Исключение не соответствует исходному требованию.")
+        removed.add(index)
+    keep = [i for i in range(1, len(original)+1) if i not in removed]
+    remap = {old: new for new, old in enumerate(keep, 1)}
+    added = plan["added"]
+    quotes = [a["quote"] for a in added]
+    if (any(not q.strip() or q not in report["text"] or q in original for q in quotes)
+            or len(set(quotes)) != len(quotes) or not (keep or quotes)):
+        raise ValueError("Проверьте цитаты новых требований.")
+    priorities = [a["priority"] for a in added]
+    if set(priorities) - {"required", "preferred", "responsibility"}:
+        raise ValueError("Неизвестный приоритет требования.")
+    extra = {
+        "criteria": quotes, "search_queries": quotes, "priorities": priorities,
+        "criterion_categories": ["responsibility" if p == "responsibility" else "hard_skill" for p in priorities],
+        "criterion_sub_checks": [planned_checks(q, []) for q in quotes],
+        "ranked": [[] for _ in quotes],
+    }
+    for field, suffix in extra.items():
+        values = report.get(field)
+        if values:
+            if len(values) != len(original):
+                raise ValueError(f"Несогласованный список {field}")
+            report[field] = [values[i-1] for i in keep] + suffix
+    draft = report["draft"]
+    draft["matches"] = [dict(m, index=remap[m["index"]]) for m in draft["matches"] if m["index"] in remap]
+
+
 def dataset(db):
-    rows = db.execute("""SELECT c.id,c.vacancy,c.split,c.gold,c.revision,r.report
-                         FROM vl_cases c JOIN vacancy_reports r ON c.source=r.id ORDER BY c.rowid""")
-    return [dict(id=key, vacancy=vacancy, split=split, gold=json.loads(gold) if gold else None,
-                 revision=rev, report=json.loads(raw)) for key, vacancy, split, gold, rev, raw in rows]
+    rows = db.execute("""SELECT c.id,c.vacancy,c.split,c.gold,c.revision,r.report,p.plan
+                         FROM vl_cases c JOIN vacancy_reports r ON c.source=r.id
+                         LEFT JOIN vl_curations p ON p.id=c.id ORDER BY c.rowid""")
+    cases = []
+    for key, vacancy, split, raw_gold, rev, raw, raw_plan in rows:
+        gold = json.loads(raw_gold) if raw_gold else None
+        report = json.loads(raw)
+        plan = json.loads(raw_plan) if raw_plan else {}
+        if plan:
+            curate(report, plan)
+        cases.append(dict(id=key, vacancy=vacancy, split=split, gold=gold, revision=rev,
+                          codex=bool(gold and gold[0].get("author") == "codex"),
+                          report=report, plan=plan))
+    return cases
 
 
 def fingerprint(cases):
-    return digest([(c["id"], c["split"], c["report"]["id"], c["revision"], c["gold"])
+    return digest([(c["id"], c["split"], c["report"]["id"], c["revision"], c["gold"], c.get("plan"))
                    for c in cases if c["gold"]])

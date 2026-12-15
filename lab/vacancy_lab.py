@@ -85,7 +85,7 @@ def dashboard(request: Request):
         hist = history(db)
         for c in cases:
             c["stats"] = hist.get(c["id"], {"reports": 1, "disputed": []})
-            if c["gold"] and c["split"] != "test":
+            if c["gold"] and c["split"] != "test" and not c["plan"].get("added"):
                 c["score"] = metrics.score(c["report"], c["gold"])
         runs = list(db.execute("SELECT id,choice,state,created FROM vl_runs ORDER BY rowid DESC LIMIT 40"))
         releases = [(key, json.loads(raw)) for key, raw in db.execute(
@@ -296,7 +296,7 @@ async def start(background: BackgroundTasks, choice: Annotated[str, Form()] = "n
         db.execute("INSERT INTO vl_runs(id,base,candidate,choice,dataset,state,result) VALUES(?,?,?,?,?,?,?)",
                    (key, base, candidate, choice, fingerprint, "running", versions.encode(data)))
     activity.begin(key, "Сравнение версий агента", kind="lab")
-    meter = running[key] = trace.Budget(budget)
+    meter = running[key] = trace.Budget(budget, require_known_cost=True)
     background.add_task(execute, key, cases, {"base": (base, config), "candidate": (candidate, modified)}, data, meter)
     return RedirectResponse(f"{BASE}/runs/{key}", status_code=303)
 

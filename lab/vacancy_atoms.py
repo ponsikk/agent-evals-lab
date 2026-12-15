@@ -79,11 +79,33 @@ _ACTION_PATTERNS = (
      r"\b(?:designers?|design team|дизайнер\w*|команд\w* дизайна|ux|ui)\b"),
     (r"\b(?:client[- ]facing flows?|клиентск\w* сценари\w*)\b",
      r"\b(?:clients?|customers?|consumers?|клиент\w*|заказчик\w*|покупател\w*|b2[bc])\b"),
+    (r"\b(?:проектирова\w*|спроектирова\w*|design(?:ed|ing)?)\b.{0,48}"
+     r"\b(?:баз\w* данных|бд|схем\w*|databases?|schemas?)\b",
+     r"\b(?:проектирова\w*|спроектирова\w*|моделирова\w*|схем\w*|design\w*|model(?:ed|led|ing)|schemas?)\b"),
+    (r"\b(?:build\w*|built|maintain\w*|writ\w*|wrote|пиш\w*|писа\w*|поддерж\w*|собира\w*|собрал\w*)\b"
+     r".{0,48}\bdocker[- ‑]?(?:images?|образ\w*|files?)\b",
+     r"\b(?:dockerfile\w*|docker build|(?:docker|container)[- ‑]?(?:images?|образ\w*)|образ\w* контейнер\w*)\b"),
+    (r"\b(?:support(?:ing|ed)? (?:a |the )?(?:live |production )?(?:product|service)|"
+     r"поддержк\w* (?:готового )?(?:продукт\w*|сервис\w*))\b",
+     r"\b(?:support\w*|maintain\w*|maintenance|поддерж\w*|сопровожд\w*)\b"),
+    (r"\b(?:ai[- ‑](?:инструмент\w*|помощник\w*) (?:в|для) (?:разработк\w*|программировани\w*)|"
+     r"ai[- ](?:assisted (?:development|coding)|coding (?:tools?|assistants?)))\b",
+     r"\b(?:copilot|cursor|claude code|codex|ai[- ‑](?:coding|assisted|инструмент\w*|помощник\w*)|"
+     r"(?:генерац\w*|генерир\w*) код\w*|code generation)\b"),
 )
 ACTION_ANCHORS = tuple((re.compile(check, re.I), re.compile(source, re.I)) for check, source in _ACTION_PATTERNS)
 
 
-def missing_action_source(check, evidence):
+# In a language requirement, the activity following "for" is the setting, not
+# an independent qualification. A code review alone does not establish fluency.
+ENGLISH_USE = re.compile(r"\b(?:английск\w*\s+для|english\s+for)\b", re.I)
+ENGLISH = re.compile(r"\b(?:английск\w*|english)\b", re.I)
+
+
+def missing_action_source(check, evidence, criterion=""):
+    usage = ENGLISH_USE.search(criterion)
+    if usage and check.casefold() in criterion[usage.end():].casefold() and not ENGLISH.search(evidence):
+        return True
     return not ALTERNATIVE.search(check) and any(
         action.search(check) and not source.search(evidence) for action, source in ACTION_ANCHORS
     )

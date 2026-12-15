@@ -11,6 +11,7 @@ from .vacancy_retrieval import CANDIDATE_LIMIT, EVIDENCE_LIMIT, EvidencePath
 
 MAX_SEARCH_ATTEMPTS = 2
 SEARCH_OUTPUT_LIMIT = 1536
+SEARCH_BATCH_SIZE = 15
 QueryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 
@@ -24,7 +25,7 @@ class RetrievalQuery(BaseModel):
 class QueryRewrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    queries: list[RetrievalQuery] = Field(max_length=15)
+    queries: list[RetrievalQuery] = Field(max_length=SEARCH_BATCH_SIZE)
 
 
 class CriterionGrade(BaseModel):
@@ -38,7 +39,7 @@ class CriterionGrade(BaseModel):
 class RetrievalGrades(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    grades: list[CriterionGrade] = Field(max_length=15)
+    grades: list[CriterionGrade] = Field(max_length=SEARCH_BATCH_SIZE)
 
 
 def split_query(criterion, base_query, atoms):

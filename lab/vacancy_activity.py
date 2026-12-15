@@ -34,6 +34,7 @@ class Budget:
     stopped: bool = False
     lost_requests: int = 0
     calls: list[tuple[str, int]] = field(default_factory=list)
+    require_known_cost: bool = False
 
     def check(self):
         if self.stopped:

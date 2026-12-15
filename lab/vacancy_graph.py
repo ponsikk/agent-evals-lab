@@ -60,7 +60,26 @@ ALIASES = {
     "LangGraph": ("langgraph",),
     "MCP": ("mcp",),
 }
-CANONICAL = {alias: name for name, aliases in ALIASES.items() for alias in aliases}
+# Broader semantic neighbors belong only in retrieval, never in literal skill checks.
+SEARCH_ONLY = {
+    "Product support": (
+        "support a live product", "supporting a live product", "production support",
+        "maintained a live service", "поддержка готового продукта", "поддержка продукта",
+        "поддерживал продукт", "сопровождение продукта",
+    ),
+    "Documentation": (
+        "technical documentation", "document technical", "техническая документация",
+        "технической документации", "техническую документацию",
+    ),
+    "Refactoring": (
+        "maintainable code", "easy to maintain", "refactored", "refactoring", "рефакторинг",
+    ),
+    "External integration": (
+        "external services", "third-party services", "сторонние сервисы", "сторонние интеграции",
+        "внешними сервисами", "внешних сервисов", "внешними api",
+    ),
+}
+CANONICAL = {alias: name for name, aliases in {**ALIASES, **SEARCH_ONLY}.items() for alias in aliases}
 MENTIONS = re.compile(
     r"(?<!\w)(?:"
     + "|".join(re.escape(a) for a in sorted(CANONICAL, key=len, reverse=True))
@@ -69,22 +88,40 @@ MENTIONS = re.compile(
 )
 
 
-def entities(text):
+def entities(text, *, search=False):
     normalized = " ".join(text.translate(DASHES).split())
     found = {CANONICAL[m.group().lower()] for m in MENTIONS.finditer(normalized)}
     if "A2A" in found:
         found.add("Взаимодействие агентов")
-    return found
+    return found if search else found - SEARCH_ONLY.keys()
+
+
+def explicit_practice(phrase):
+    """Match a complete short practice, never a substring in a longer claim."""
+    normalized = " ".join(phrase.translate(DASHES).casefold().strip(" .;").split())
+    entity = CANONICAL.get(normalized)
+    return entity if entity in PRACTICES or entity == "Product support" else None
+
+
+def practice_sources(facts):
+    result = defaultdict(list)
+    for key, line in facts.items():
+        # The profile importer prefixes each fact with a single role and date range.
+        body = re.sub(r"^[^\n]+ · [^\n]+ \([^)]+\) — ", "", line, count=1)
+        practice = explicit_practice(body)
+        if practice:
+            result[practice].append(key)
+    return result
 
 
 def technology_paths(facts, criteria):
     by_entity = defaultdict(list)
     for key, fact in facts.items():
-        for entity in entities(fact):
+        for entity in entities(fact, search=True):
             by_entity[entity].append(key)
     for criterion in criteria:
         paths = defaultdict(list)
-        for entity in sorted(entities(criterion)):
+        for entity in sorted(entities(criterion, search=True)):
             for key in by_entity[entity]:
                 paths[key].append(entity)
         yield dict(paths)

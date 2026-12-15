@@ -78,7 +78,6 @@ def review_findings(draft, review, evidence):
     texts = {
         "resume": draft["resume"],
         "letter": draft["letter"],
-        "proposal": "\n".join(match.get("proposal", "") for match in draft["matches"]),
     }
     blockers = []
     reference_errors = []
@@ -119,18 +118,21 @@ def review_findings(draft, review, evidence):
         if issue.field == "explanation":
             field = f"Объяснение требования {issue.index}"
             match = matches.get(issue.index, {})
-            text = "\n".join([
-                match.get("explanation", ""),
-                *(atom.get("reason", "") for atom in match.get("sub_checks", [])),
-            ])
+            fragments = [match.get("explanation", ""),
+                         *(atom.get("reason", "") for atom in match.get("sub_checks", []))]
+        elif issue.field == "proposal":
+            field = FIELD_LABELS["proposal"]
+            targets = [matches.get(issue.index, {})] if issue.index is not None else matches.values()
+            # No quote may straddle two unrelated edits, even after whitespace normalization.
+            fragments = [match.get("proposal", "") for match in targets]
         elif issue.field is not None:
             field = FIELD_LABELS[issue.field]
-            text = texts[issue.field]
+            fragments = [texts[issue.field]]
         else:
             reference_errors.append("Ревьюер не указал поле черновика для замечания.")
             continue
         quote = " ".join((issue.quote or "").split())
-        if quote and quote in " ".join(text.split()):
+        if quote and any(quote in " ".join(text.split()) for text in fragments):
             if explicit_confirmation(issue, evidence):
                 notes.append({**issue.model_dump(exclude_none=True), "issue_type": "editorial_note",
                               "reference": "explicit_confirmation"})

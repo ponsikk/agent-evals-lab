@@ -15,7 +15,7 @@ from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from .knowledge import client, vector
-from .vacancy_graph import PRACTICES, evidence_paths, fuse_rankings, technology_paths
+from .vacancy_graph import PRACTICES, SEARCH_ONLY, evidence_paths, fuse_rankings, technology_paths
 
 COLLECTION = "vacancy_facts_v1"
 HYBRID_COLLECTION = "vacancy_facts_hybrid_v1"
@@ -201,7 +201,7 @@ def hybrid_paths(facts, scoped, criteria, snapshot, contexts, experience, cache_
             scores = reranker.rerank(query, [scoped[key] for key in candidates])
             ranked = sorted(zip(scores, candidates, strict=True), key=lambda item: item[0], reverse=True)
             ids = [key for _, key in ranked[:EVIDENCE_LIMIT]]
-        practices = {key: links for key, links in graph.items() if PRACTICES.keys() & set(links)}
+        practices = {key: links for key, links in graph.items() if (PRACTICES.keys() | SEARCH_ONLY.keys()) & set(links)}
         ids = fuse_rankings(ids, practices, EVIDENCE_LIMIT)
         paths.append(EvidencePath(vector=candidates, graph=graph, fused=ids, mode="hybrid"))
     return paths
