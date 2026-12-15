@@ -1,0 +1,53 @@
+{% extends "layout.html" %}{% block title %}Эталон · {{ r.title }}{% endblock %}{% block content %}
+<link rel="stylesheet" href="/static/vacancy_lab.css">
+<div class="vl">
+<a href="/vacancies/lab#cases">← Лаборатория</a>
+<h1>{{ r.title }}</h1>
+<p>{{ case.split }} · {{ case.id[:12] }} · {{ r.criteria|length }} требований</p>
+<details><summary>Исходный текст вакансии</summary><p class="copy">{{ r.text }}</p></details>
+<p>Сверьте каждое требование с исходными строками резюме. Выберите все факты, необходимые для подтверждения. Для пробела оставьте список пустым.</p>
+{% if case.split == 'test' %}<p>Закрытая выборка. Подсказки прошлых ответов скрыты.</p>{% endif %}
+<form method="post" action="/vacancies/lab/cases/{{ case.id }}">
+<input type="hidden" name="revision" value="{{ case.revision }}">
+{% for criterion in r.criteria %}{% set i=loop.index %}{% set hint=hints.get(i,{}) %}
+{% set gold=case.gold[i-1] if case.gold else {} %}
+<section>
+<h2>{{ i }}. {{ criterion }}</h2>
+{% if case.split != 'test' %}
+{% if criterion in stats.disputed %}<small class="warn">Статус менялся в прошлых прогонах.</small>{% endif %}
+<small>Подсказка модели · {{ hint.status or 'нет' }} · {{ hint.facts|default([])|join(', ') or 'без фактов' }}</small>
+{% endif %}
+<label for="s{{ i }}">Ваша оценка</label>
+<select required name="s{{ i }}" id="s{{ i }}">
+<option value="">Выберите статус</option>
+{% for value,title in [('matched','Подтверждено'), ('partial','Частично'), ('gap','Нет подтверждения')] %}
+<option value="{{ value }}" {% if gold.status==value %}selected{% endif %}>{{ title }}</option>{% endfor %}
+</select>
+<details class="facts"><summary>Факты резюме · <span>{{ gold.facts|default([])|join(', ') or 'не выбраны' }}</span></summary>
+{% for key, text in r.facts.items() %}
+<label><input type="checkbox" name="f{{ i }}" value="{{ key }}" {% if key in gold.facts|default([]) %}checked{% endif %}>
+<b>{{ key }}</b> {{ text }}</label>
+{% endfor %}
+</details>
+</section>
+{% endfor %}
+<label><input type="checkbox" required name="reviewed" value="yes"> Я сверил требования и факты. Этот пример подходит для оценки.</label>
+<button>Сохранить эталон</button>
+<small>Изменение эталона требует нового замера перед публикацией.</small>
+</form></div>
+<script>
+document.querySelectorAll('.facts').forEach(box => {
+  const select = box.parentElement.querySelector('select');
+  function update() {
+    const ids = Array.from(box.querySelectorAll('input:checked'), el => el.value);
+    box.querySelector('summary span').textContent = ids.join(', ') || 'не выбраны';
+    const gap = select.value === 'gap';
+    select.setCustomValidity(select.value && gap === Boolean(ids.length)
+      ? (gap ? 'Снимите отметки с фактов для пробела' : 'Отметьте факты в списке ниже') : '');
+  }
+  box.addEventListener('change', update);
+  select.addEventListener('change', () => {box.open = select.value && select.value !== 'gap'; update();});
+  update();
+});
+</script>
+{% endblock %}

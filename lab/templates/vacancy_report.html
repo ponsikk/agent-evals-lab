@@ -1,5 +1,6 @@
 {% extends "layout.html" %}{% block content %}
 <a href="/vacancies">← Агент-вакансии</a><h1>{{ s.title }}</h1><p>{{ s.mode }} · язык комплекта {{ s.language }}</p>
+{% if s.agent_version %}<p><a href="/vacancies/lab">Версия агента · {{ s.agent_version[:10] }}</a> · {{ s.agent_changes|join(', ') or 'базовая' }}</p>{% endif %}
 <form method="post" action="/vacancies/{{ s.id }}/improvement" class="codex-task">
 <div class="actions">
 <a href="/vacancies/{{ s.id }}/improvement">Открыть промпт для Codex →</a>

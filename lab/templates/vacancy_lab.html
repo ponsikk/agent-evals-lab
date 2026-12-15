@@ -1,0 +1,60 @@
+{% extends "layout.html" %}{% block title %}Лаборатория · Agent Evals Lab{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="/static/vacancy_lab.css">
+<div class="vl">
+<div class="bar"><a href="/vacancies">← Агент-вакансии</a><a href="#versions">История версий ↓</a></div>
+<h1>Лаборатория самоулучшения<span>.</span></h1>
+<div class="bar"><strong class="good">Активна · {{ base[:10] }}</strong>
+<span>{{ config.changes|join(' · ') or 'Базовые настройки' }}</span></div>
+<p>Эта версия работает для новых вакансий. Сравните одно изменение на нескольких вакансиях перед публикацией.</p>
+<div class="stats">
+<div><b>{{ cases|length }}</b>Пар вакансий и резюме</div>
+<div><b>{{ profiles }}</b>Профилей</div>
+<div><b>{{ size }}</b>Требований</div>
+<div><b>{{ reviewed }} / {{ cases|length }}</b>Проверено вручную</div>
+</div>
+<section id="cases">
+<div class="bar"><h2>1. Проверить эталоны</h2><a href="#run">К эксперименту ↓</a></div>
+<p>Разметьте сначала одну вакансию train для пробного замера. Подтвердите статус и строки резюме для каждого требования.</p>
+<div class="splits">{% for split, label in [('train','Настройка'), ('dev','Проверка'), ('test','Закрытый тест')] %}
+<div><b>{{ label }} · {{ split }}</b><small>{{ counts[split] }} из {{ minimum }} разных вакансий для допуска</small></div>
+{% endfor %}</div>
+<small>В истории train и dev найдено {{ disputes }} требований с разными статусами. Модели и настройки прошлых прогонов могли отличаться.</small>
+<p><a href="/vacancies/lab/history/codex">Промпт Codex по расхождениям в истории →</a></p>
+<div class="scroll"><table><thead><tr><th>Вакансия</th><th>Набор</th><th>Требований</th><th>История</th><th>Эталон</th></tr></thead><tbody>
+{% for c in cases %}
+<tr><td><a href="/vacancies/lab/cases/{{ c.id }}">{{ c.report.title }}</a><small>{{ c.id[:12] }}</small></td>
+<td>{{ c.split }}</td><td>{{ c.report.criteria|length }}</td><td>{{ c.stats.reports }} прог.
+{% if c.split != 'test' and c.stats.disputed %}<small class="warn">Расхождения · {{ c.stats.disputed|length }}</small>{% endif %}</td>
+<td><a href="/vacancies/lab/cases/{{ c.id }}">{{ 'Проверен' if c.gold else 'Разметить →' }}</a>
+{% if c.score %}<small>Совпало в исходном отчёте · {{ c.score.correct|length }}/{{ c.score.total }}</small>{% endif %}</td></tr>
+{% else %}<tr><td colspan="5">После первого полного анализа вакансия появится здесь.</td></tr>{% endfor %}
+</tbody></table></div>
+</section>
+<section id="run">
+<h2>2. Сравнить с активной версией</h2>
+<p>Для каждой вакансии фиксируем требования и снимок резюме. Автор и ревьюер работают с обеими версиями. Метрики считает Python. Повторный вызов для выбора гипотезы или сравнения не требуется.</p>
+{% if not enough %}<p class="warn">Пробный режим. Публикация и запуск на test закрыты до разметки минимум {{ minimum }} вакансий в каждом наборе.</p>{% endif %}
+<form method="post" action="/vacancies/lab/run" onsubmit="this.querySelector('button').disabled=true">
+<label for="change">Изменение</label><select name="choice" id="change">
+<option value="next">Следующее по очереди</option>
+{% for key, label in available.items() %}<option value="{{ key }}">{{ key }} · {{ label }}</option>{% endfor %}</select>
+<div class="fields"><label>Повторов на каждую версию <input type="number" required name="repeats" min="2" max="5" value="2"></label>
+<label>Порог расхода токенов <input type="number" name="budget" min="1000" max="5000000" value="500000" required></label></div>
+<small>Используются {{ config.runtime.writer or 'автор' }} и {{ config.runtime.reviewer or 'ревьюер' }}. Последний запрос может превысить порог. Остановка доступна на странице эксперимента.</small>
+<button {% if not counts.train or not available or not ready or (runs and runs[0][2]=='running') %}disabled{% endif %}>Начать парный замер · платные вызовы</button>
+{% if not counts.train %}<small>Для старта нужен проверенный пример train.</small>{% elif not available %}<small>Нет непроверенных настроек для этой версии и разметки.</small>{% elif not ready %}<small>Проверьте настройки моделей.</small>{% endif %}
+</form></section>
+<section><h2>3. Результаты и задачи для Codex</h2>
+{% for key, choice, state, date in runs %}
+<div class="bar entry"><a href="/vacancies/lab/runs/{{ key }}">{{ choice }} · {{ key[:8] }} →</a>
+<span>{{ states[state] }}</span><small>{{ date }} UTC</small></div>
+{% else %}Здесь появятся сравнения агента на всём наборе.{% endfor %}</section>
+<section id="versions"><h2>Опубликованные версии</h2>
+{% for key, v in versions %}
+<div class="bar entry"><div><b>{{ key[:10] }}</b> · {{ v.changes|join(', ') or 'Базовые настройки' }}
+<small>{{ v.runtime.writer }} · {{ v.runtime.reviewer }} · {{ v.runtime.search }} · сборка {{ v.runtime.code[:10] }}</small></div>
+{% if key==base %}<strong class="good">Активна</strong>{% elif v.runtime==config.runtime %}
+<form method="post" action="/vacancies/lab/versions/{{ key }}/activate"><button>Вернуть версию</button></form>
+{% else %}<small>Другая сборка или модели</small>{% endif %}</div>{% endfor %}
+</section></div>{% endblock %}

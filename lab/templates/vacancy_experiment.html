@@ -1,5 +1,6 @@
 <section id="experiment">
-<h2>Самоулучшение</h2>
+<h2>Эксперимент с одним откликом</h2>
+<p>Результат действует только для этой вакансии. <a href="/vacancies/lab">Улучшить агента на наборе вакансий →</a></p>
 {% if s.experiment %}
 {% set series = s.experiment %}
 <p><strong>{{ 'Лучший вариант · попытка ' ~ series.best_round if series.best_round else 'Сохранён исходный вариант' }}</strong>
@@ -11,6 +12,10 @@
 {% if series.baseline_first_pass and series.best_first_pass %}
 <p>Первый проход с поиском · {{ series.baseline_first_pass }} → {{ series.best_first_pass }} токенов.
 Повторы автора и ревьюера · {{ series.baseline_tokens - series.baseline_first_pass }} → {{ series.best_tokens - series.best_first_pass }}.
+{% if series.baseline_search_tokens is number and series.best_search_tokens is number %}
+<small>Поиск · {{ series.baseline_search_tokens }} → {{ series.best_search_tokens }}.
+Автор и ревьюер без повторов · {{ series.baseline_first_pass - series.baseline_search_tokens }} → {{ series.best_first_pass - series.best_search_tokens }}.</small>
+{% endif %}
 <small>При равном качестве для победы нужна экономия от 5% и на первом проходе, и за весь анализ.</small></p>
 {% endif %}
 {% if continuation %}
@@ -35,7 +40,7 @@
 <small>Первый проход · {{ trial.first_pass_tokens }}. Повторы · {{ trial.tokens - trial.first_pass_tokens }}.</small>
 {% endif %}
 {% if trial.reused_search_tokens %}
-<small>Поиск из исходного отчёта · {{ trial.reused_search_tokens }}.
+<small>{{ trial.search_source or 'Поиск из исходного отчёта' }} · {{ trial.reused_search_tokens }}.
 Новые вызовы анализа · {{ trial.charged_tokens if trial.charged_tokens is not none else 'нет данных' }}.</small>
 {% endif %}
 </td><td>{{ trial.issues }}</td>
@@ -67,6 +72,6 @@
 <label>Порог токенов <input type="number" name="budget" min="1" max="1000000" value="{{ default_budget }}" required></label>
 <button type="submit">Запустить серию · платные вызовы</button>
 </form>
-<small>Модель проверяет по одному изменению на тех же требованиях и фактах. Для изменений текста и ревью используется сохранённая выдача с известной стоимостью. Остановка после трёх отклонений подряд или при достижении порога. Последний запрос может превысить порог.</small>
+<small>Модель проверяет по одному изменению на тех же требованиях и фактах. Сохранённая выдача с известной стоимостью учитывается в сравнении и не списывается повторно. Остановка после трёх отклонений подряд или при достижении порога. Последний запрос может превысить порог.</small>
 {% endif %}
 </section>

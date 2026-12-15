@@ -1,0 +1,41 @@
+{% extends "layout.html" %}{% block title %}Парный замер · {{ run.choice }}{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="/static/vacancy_lab.css">
+{% set data=run.result %}
+<div class="vl">
+<a href="/vacancies/lab">← Лаборатория</a>
+<h1>{{ run.choice }}</h1><p>{{ changes[run.choice] }}</p>
+<div class="bar"><strong>{{ states[run.state] }}</strong><span>{{ run.base[:10] }} → {{ run.candidate[:10] }}</span></div>
+<p>{{ data.pairs|length }} из {{ data.total }} пар · {{ data.repeats }} повтора · учтено {{ data.used }} из {{ data.budget }} токенов</p>
+{% if data.error %}<p class="error">{{ data.error }}</p>{% endif %}
+{% if run.state=='running' %}
+<form method="post" action="/vacancies/lab/runs/{{ run.id }}/stop"><button>Остановить после текущего запроса</button></form>
+<script>setTimeout(() => window.location.reload(), 5000)</script>
+{% else %}<p><a href="/vacancies/lab/runs/{{ run.id }}/codex">Открыть задачу для Codex →</a></p>{% endif %}
+{% for split in ['train','dev','test'] %}{% set s=data.scores.get(split) %}
+{% if s %}<section><h2>{{ split }} · вакансий {{ s.cases }}, пар {{ s.pairs }}</h2>
+<div class="scroll"><table><thead><tr><th>Метрика</th><th>База</th><th>Кандидат</th></tr></thead><tbody>
+{% for field,label in [('quality','Верный статус и факты, %'),('unsupported','Лишние подтверждения'),('unstable','Нестабильные примеры'),('first','Токены первого прохода'),('tokens','Токены с повторами'),('variation','Среднее стандартное отклонение токенов')] %}
+<tr><td>{{ label }}</td><td>{{ s.base[field] }}</td><td>{{ s.candidate[field] }}</td></tr>{% endfor %}
+</tbody></table></div>
+<p>95% интервал изменения точности · {{ (100*s.quality_ci[0])|round(2) }} … {{ (100*s.quality_ci[1])|round(2) }} п. п.
+<br>95% интервал экономии · {{ (100*s.saving_ci[0])|round(2) }} … {{ (100*s.saving_ci[1])|round(2) }}%</p>
+{% for reason in s.failures %}<p class="warn">{{ reason }}</p>{% else %}<p class="good">Порог пройден</p>{% endfor %}
+</section>{% endif %}{% endfor %}
+<small>Интервалы получены парной повторной выборкой по вакансиям. На малом наборе они предварительные. Для сопоставимости стоимость общего поиска включена в обе версии, в фактический расход только один раз. Извлечение требований зафиксировано.</small>
+{% if data.calls %}<p>Вызовы · {% for key,value in data.calls.items() %}{{ key }} × {{ value }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+<h2>Проверка откликов</h2>
+{% for p in data.pairs if p.split != 'test' %}
+<details><summary>{{ p.split }} · {{ p.case[:12] }} · повтор {{ p.repeat }}</summary>
+<a href="/vacancies/lab/cases/{{ p.case }}">Сверить с источником →</a>
+{% for arm,label in [('base','База'),('candidate','Кандидат')] %}{% set a=p[arm] %}
+<h3>{{ label }} · совпало {{ a.correct|length }} / {{ a.total }}</h3><p class="copy">{{ a.letter }}</p>
+<small class="copy">{{ a.resume }}</small>{% for edit in a.edits %}<p>{{ edit }}</p>{% endfor %}
+<small>Анализ · {{ a.tokens }}, поиск · {{ a.search }}, оплачено · {{ a.charged }} токенов.</small>
+{% endfor %}</details>
+{% endfor %}
+{% if run.state=='eligible' %}
+<section><h2>Публикация</h2><form method="post" action="/vacancies/lab/runs/{{ run.id }}/publish">
+<label><input type="checkbox" name="checked" value="yes" required> Я проверил показанные резюме, письма и правки. Они полезны и подтверждены источниками.</label>
+<button>Применить к новым вакансиям</button></form></section>
+{% endif %}</div>{% endblock %}

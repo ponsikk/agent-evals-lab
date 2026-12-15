@@ -106,6 +106,8 @@ def restore_costs(summary, baseline_events, events):
     if not baseline or baseline[0] != summary["baseline_tokens"]:
         return
     summary["baseline_first_pass"] = baseline[2]
+    summary["baseline_search_tokens"] = baseline[1]
+    summary["best_search_tokens"] = baseline[1] if not summary["best_round"] else None
     passes = {0: baseline[2]}
     trials = {trial["number"]: trial for trial in summary["trials"]}
     start = 0
@@ -120,6 +122,9 @@ def restore_costs(summary, baseline_events, events):
         cost = logged_cost(batch, trial.get("reused_search_tokens", 0))
         if cost and cost[0] == trial["tokens"]:
             trial["first_pass_tokens"] = passes[trial["number"]] = cost[2]
+            trial["search_tokens"] = cost[1]
+            if trial["number"] == summary["best_round"]:
+                summary["best_search_tokens"] = cost[1]
             parent = passes.get(trial["parent"])
             if (trial["accepted"] and trial["reason"].startswith("При равном качестве сэкономлено")
                     and parent and not saves_tokens(parent, cost[2])):
@@ -127,16 +132,67 @@ def restore_costs(summary, baseline_events, events):
     summary["best_first_pass"] = passes.get(summary["best_round"])
 
 
-def reusable_search(original, summary, changes):
-    cost = summary.get("baseline_search_tokens")
-    if not cost or "single_search" in changes or not original.get("fact_snapshot"):
-        return {}
-    ranked = original["ranked"]
+def first_round(original, events):
+    """Replay only a complete, metered first round for the exact snapshot and query plan."""
+    snapshot = plan = rows = None
+    for pos, event in enumerate(events):
+        details = event.get("details") or {}
+        message = event["message"]
+        if message == "Зафиксирована версия фактов":
+            snapshot = details.get("версия")
+        elif message == "Подготовлены запросы по требованиям":
+            plan = details.get("запросы")
+        elif message == "Qdrant и граф вернули кандидатов" and details.get("раунд") == 1:
+            rows = details.get("результаты")
+        elif message == "Проверена релевантность выдачи":
+            if details.get("раунд") != 1 or not snapshot or snapshot != original.get("fact_snapshot"):
+                return {}, 0
+            cost = logged_cost(events[:pos])
+            if not cost or not cost[1] or not rows or not plan:
+                return {}, 0
+            try:
+                if plan != flow.initial_queries(original):
+                    return {}, 0
+                queries = list(dict.fromkeys(item["query"] for item in plan))
+                if queries != [row["запрос"] for row in rows]:
+                    return {}, 0
+                paths = flow.group_paths(
+                    {"criteria": original["criteria"]},
+                    [flow.RetrievalQuery.model_validate(item) for item in plan], queries, rows,
+                )
+                ranked = details["факты_по_требованиям"]
+                for path, group in zip(paths, ranked, strict=True):
+                    ids = set(path["fused"]) | set(path["vector"]) | set(path["graph"])
+                    if ids - original["facts"].keys() or not isinstance(group, list) or set(group) - set(path["fused"]):
+                        return {}, 0
+                    path["fused"] = group
+            except (ValueError, KeyError, TypeError):
+                return {}, 0
+            return {"ranked": ranked, "retrieval": paths, "search_attempts": 1}, cost[1]
+    return {}, 0
+
+
+def reusable_search(original, best, summary, choice, events):
+    if not original.get("fact_snapshot"):
+        return {}, 0, ""
+    if choice == "single_search":
+        frozen, cost = first_round(original, events)
+        return frozen, cost, "Первый раунд исходного поиска"
+    single = "single_search" in summary["changes"]
+    source = best if single else original
+    cost = summary.get("best_search_tokens" if single else "baseline_search_tokens")
+    if not cost or (single and source.get("search_attempts") != 1):
+        return {}, 0, ""
+    if source.get("fact_snapshot") != original["fact_snapshot"] or source.get("criteria") != original["criteria"]:
+        return {}, 0, ""
+    ranked = source.get("ranked", [])
     if len(ranked) != len(original["criteria"]) or any(
         key not in original["facts"] for group in ranked for key in group
     ):
-        return {}
-    return {key: original[key] for key in ("ranked", "retrieval", "search_attempts") if key in original}
+        return {}, 0, ""
+    frozen = {key: source[key] for key in ("ranked", "retrieval", "search_attempts") if key in source}
+    label = f"Поиск из попытки №{summary['best_round']}" if single else "Поиск из исходного отчёта"
+    return frozen, cost, label
 
 
 def can_run(report):
@@ -161,6 +217,8 @@ def can_resume(report):
 
 
 def regression(best, candidate):
+    if candidate.get("review_reference_errors"):
+        return "Ревью не пройдено. " + candidate["review_reference_errors"][0]
     if candidate.get("review_failed") or candidate["issues"]:
         return "Ревью не пройдено."
     current = {m["index"]: m for m in candidate["draft"]["matches"]}
@@ -285,9 +343,10 @@ def initial_summary(original, events, limit, budget):
     baseline, search, first = cost or (None, None, None)
     return {
         "limit": limit, "budget": budget.limit, "baseline_tokens": baseline,
-        "baseline_search_tokens": search, "baseline_first_pass": first, "best_first_pass": first,
+        "baseline_search_tokens": search, "best_search_tokens": search,
+        "baseline_first_pass": first, "best_first_pass": first,
         "baseline_issues": len(original["issues"]), "best_tokens": baseline, "best_round": 0,
-        "trials": [], "changes": list(original.get("trial_changes", [])),
+        "trials": [], "changes": list(flow.settings_for_run(original)),
         "diagnostics": [task.title for task in diagnose(original, events)],
         "writer": os.getenv("WRITER_MODEL"), "reviewer": os.getenv("REVIEWER_MODEL"),
     }
@@ -326,10 +385,9 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             changes = [*summary["changes"], proposal.choice]
             trial_id = str(uuid4())
             trace.emit("Оптимизатор", label, гипотеза=proposal.reason, run_id=trial_id)
-            frozen = reusable_search(original, summary, changes)
-            reused = summary["baseline_search_tokens"] if frozen else 0
+            frozen, reused, source = reusable_search(original, best, summary, proposal.choice, events)
             if frozen:
-                trace.emit("Оптимизатор", "Использована исходная выдача поиска", токены_поиска=reused)
+                trace.emit("Оптимизатор", source, токены_поиска=reused)
             started = budget.used
             call_start = len(budget.calls)
             lost_before = budget.lost_requests
@@ -341,9 +399,9 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             # Compare full analysis costs. Only new calls count towards the actual budget.
             charged = budget.used - started if budget.lost_requests == lost_before else None
             tokens = charged + reused if charged is not None else None
-            measured, _, first = analysis_cost(budget.calls[call_start:], reused)
+            measured, search, first = analysis_cost(budget.calls[call_start:], reused)
             if measured != tokens:
-                first = None
+                first = search = None
             if original.get("eval_result"):
                 state["eval_result"] = vacancy_evals.grade(state["draft"]["matches"])
             losses = evidence_losses(
@@ -358,13 +416,17 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             trial = {
                 "number": number, "choice": proposal.choice, "label": label, "hypothesis": proposal.reason,
                 "charged_tokens": charged, "reused_search_tokens": reused, "first_pass_tokens": first,
+                "search_tokens": search, "search_source": source if frozen else "",
                 "tokens": tokens, "issues": len(state["issues"]), "accepted": accepted,
                 "reason": reason, "parent": summary["best_round"], "losses": losses,
             }
             summary["trials"].append(trial)
             if accepted:
                 best = state
-                summary.update(best_round=number, best_tokens=tokens, best_first_pass=first, changes=changes)
+                summary.update(
+                    best_round=number, best_tokens=tokens, best_first_pass=first,
+                    best_search_tokens=search, changes=changes,
+                )
                 misses = 0
             else:
                 misses += 1

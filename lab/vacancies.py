@@ -13,6 +13,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from . import activity, storage, vacancy_activity, vacancy_evals, vacancy_experiment, vacancy_facts
+from . import vacancy_versions as versions
 from .models import ready
 from .observability import invoke_graph
 from .vacancy_flow import DEMO_FACTS, DEMO_JOB, invalid_evidence_matches, workflow
@@ -37,6 +38,7 @@ def init():
         db.execute("""CREATE TABLE IF NOT EXISTS vacancy_reports (
             id TEXT PRIMARY KEY, title TEXT NOT NULL, report TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0)""")
         vacancy_facts.init(db)
+        versions.init(db)
 
 
 def home(request, **extra):
@@ -292,15 +294,21 @@ async def analyze_and_save(key, text, lines, mode, language, title, source, ref,
             "language": language,
         }
     )
+    version_fields = {}
     if mode == "live" and not benchmark:
         with closing(storage.connect()) as db, db:
             inputs["fact_snapshot"] = vacancy_facts.snapshot(db, lines)
+            version_id, config = versions.active(db)
+            version_fields = dict(agent_version=version_id, agent_changes=config["changes"])
+            if config["changes"]:
+                inputs.update(version_fields)
+        vacancy_activity.emit("Агент", "Загружена конфигурация", версия=version_id, настройки=config["changes"])
         vacancy_activity.emit(
             "SQLite", "Зафиксирована версия фактов", версия=inputs["fact_snapshot"]
         )
     state = await invoke_graph(workflow, inputs, name="vacancy", run_id=key)
     report = {
-        **state,
+        **state, **version_fields,
         "eval_result": vacancy_evals.grade(state["draft"]["matches"])
         if benchmark
         else None,
@@ -325,6 +333,7 @@ def persist_report(report):
             "INSERT INTO vacancy_reports(id,title,report) VALUES(?,?,?)",
             (key, history_title, json.dumps(report, ensure_ascii=False)),
         )
+        versions.register(db, report)
     return RedirectResponse(f"/vacancies/{key}", status_code=303)
 
 
@@ -408,7 +417,7 @@ def load_run_events(key):
 def needs_trial_history(report):
     series = report.get("experiment")
     return series and (
-        "baseline_first_pass" not in series or any("losses" not in trial for trial in series["trials"])
+        "best_search_tokens" not in series or any("losses" not in trial for trial in series["trials"])
     )
 
 
@@ -430,7 +439,7 @@ def restore_trial_history(report, events):
         history[:0] = load_run_events(previous)
         previous = get(previous).get("experiment", {}).get("resumed_from")
     series = report["experiment"]
-    if "baseline_first_pass" not in series and report.get("previous_report"):
+    if "best_search_tokens" not in series and report.get("previous_report"):
         vacancy_experiment.restore_costs(series, load_run_events(report["previous_report"]), history)
     if any("losses" not in trial for trial in series["trials"]):
         recover_trial_losses(report, baseline, history)
@@ -521,7 +530,7 @@ async def stop_experiment(key: str):
 async def background_experiment(key, original, trials, meter, checkpoint):
     try:
         with vacancy_activity.observe(key, meter):
-            events = () if checkpoint else load_run_events(original["id"])
+            events = load_run_events(original["id"])
             result = await vacancy_experiment.run(original, events, trials, meter, checkpoint=checkpoint)
             persist_report({**result, "id": key})
         summary = result["experiment"]

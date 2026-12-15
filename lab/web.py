@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from . import activity, desktop_session, semantic, storage, vacancies
+from . import activity, desktop_session, semantic, storage, vacancies, vacancy_lab
 from .compare import compare
 from .domain import BASE, CHANGE, RECOVERY, Mode, Policy, demo_keys
 from .finding_eval import LABELS, final_review_eval, finding_id
@@ -40,6 +40,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Agent Evals Lab", docs_url="/docs/swagger", lifespan=lifespan)
+app.include_router(vacancy_lab.router)
 app.include_router(vacancies.router)
 app.include_router(desktop_session.router)
 app.add_middleware(desktop_session.CancelDesktopRuns)

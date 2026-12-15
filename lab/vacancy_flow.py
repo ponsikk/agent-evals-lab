@@ -117,6 +117,9 @@ class State(TypedDict, total=False):
     benchmark: bool
     resume_review: bool
     trial_changes: list[str]
+    agent_version: str
+    agent_changes: list[str]
+    fixed_requirements: bool
     review_history: list[list[str]]
     revision_stopped: bool
     revision_stop_reason: str
@@ -409,15 +412,19 @@ async def extract(s):
     }
 
 
-async def decompose_query(s):
+def initial_queries(s):
     criteria = s["criteria"]
-    atoms = s.get("criterion_sub_checks", [[] for _ in criteria])
-    base_queries = s.get("search_queries", criteria)
-    plan = [
+    atoms = s.get("criterion_sub_checks") or [[] for _ in criteria]
+    base_queries = s.get("search_queries") or criteria
+    return [
         RetrievalQuery(index=index, query=query).model_dump()
         for index, (criterion, base, parts) in enumerate(zip(criteria, base_queries, atoms, strict=True), 1)
         for query in split_query(criterion, base, parts)
     ]
+
+
+async def decompose_query(s):
+    plan = initial_queries(s)
     trace.emit("Python", "Подготовлены запросы по требованиям", запросы=plan)
     return {"active_queries": plan, "search_attempts": 0, "retry_indices": []}
 
@@ -471,6 +478,16 @@ async def search(s):
     if not plan:
         return {"ranked": [p["fused"] for p in paths], "retrieval": paths}
 
+    ranked_paths = group_paths(s, plan, queries, paths)
+    return {
+        "ranked": [p["fused"] for p in ranked_paths],
+        "retrieval": ranked_paths,
+        "search_attempts": attempts + 1,
+        "prior_relevant": s.get("ranked", [[] for _ in s["criteria"]]),
+    }
+
+
+def group_paths(s, plan, queries, paths):
     paths_by_query = dict(zip(queries, map(EvidencePath.model_validate, paths), strict=True))
     groups = defaultdict(list)
     for item in plan:
@@ -483,12 +500,7 @@ async def search(s):
         current = groups[index]
         result = merge_paths(current, old_path) if current else old_path
         ranked_paths.append(result.model_dump())
-    return {
-        "ranked": [p["fused"] for p in ranked_paths],
-        "retrieval": ranked_paths,
-        "search_attempts": attempts + 1,
-        "prior_relevant": s.get("ranked", [[] for _ in s["criteria"]]),
-    }
+    return ranked_paths
 
 
 async def grade_retrieval(s):
@@ -734,8 +746,12 @@ WRITER_HINTS = {
 }
 
 
+def settings_for_run(s):
+    return s.get("trial_changes", s.get("agent_changes", []))
+
+
 def writer_hints(s):
-    return "".join(" " + WRITER_HINTS[key] for key in s.get("trial_changes", []) if key in WRITER_HINTS)
+    return "".join(" " + WRITER_HINTS[key] for key in settings_for_run(s) if key in WRITER_HINTS)
 
 
 async def draft(s):
@@ -873,7 +889,7 @@ async def audit(s):
     decision = {"review_failed": False}
     if s["mode"] == "live":
         evidence = available_evidence(s)
-        compact = "compact_review" in s.get("trial_changes", [])
+        compact = "compact_review" in settings_for_run(s)
         review_draft = {
             **s["draft"],
             "matches": [review_match(match, compact) for match in matches],
@@ -991,7 +1007,7 @@ def after_audit(s):
 def start_at(s):
     if s.get("resume_review"):
         return "audit"
-    if s.get("trial_changes"):
+    if s.get("trial_changes") or s.get("fixed_requirements"):
         return "draft" if "ranked" in s else "decompose_query"
     if s.get("benchmark"):
         return "search" if s["mode"] == "demo" else "decompose_query"
@@ -1005,7 +1021,7 @@ def after_search(s):
 
 
 def after_grade(s):
-    if "single_search" in s.get("trial_changes", []):
+    if "single_search" in settings_for_run(s):
         return "draft"
     if s["search_attempts"] < MAX_SEARCH_ATTEMPTS and s["retry_indices"]:
         return "rewrite_query"

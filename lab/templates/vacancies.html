@@ -1,5 +1,6 @@
 {% extends "layout.html" %}{% block content %}
 <h1>Агент-вакансии</h1>
+<p><a href="/vacancies/lab">Лаборатория самоулучшения →</a> · Эталоны, эксперименты и версии агента</p>
 <section id="analyze"><form method="post" action="/vacancies/analyze" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Готовим отклик…'">
 <input type="hidden" name="mode" value="live"><input type="hidden" name="source" value="link"><input type="hidden" name="watch" value="true">
 {% if profile_facts %}<p>Для проверки используем <a href="#resume-profile" onclick="document.getElementById('resume-profile').open=true">сохранённые факты опыта</a>.</p>{% endif %}

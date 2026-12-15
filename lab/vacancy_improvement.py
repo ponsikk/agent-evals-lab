@@ -404,6 +404,12 @@ def experiment_prompt(summary, criteria):
             f"{summary['best_tokens'] - winner} токенов.",
             "При равном качестве проверяй экономию от 5% и на первом проходе, и за весь анализ.",
         ])
+    search_before, search_after = summary.get("baseline_search_tokens"), summary.get("best_search_tokens")
+    if None not in (initial, winner, search_before, search_after):
+        lines.extend([
+            f"Поиск — {search_before} → {search_after} токенов.",
+            f"Автор и ревьюер без повторов — {initial - search_before} → {winner - search_after} токенов.",
+        ])
     lines.extend(["", "### Проверенные гипотезы", ""])
     for trial in summary["trials"]:
         verdict = "принято" if trial["accepted"] else "отклонено"
@@ -419,7 +425,7 @@ def experiment_prompt(summary, criteria):
                          f"повторы — {trial['tokens'] - trial['first_pass_tokens']}.")
         if trial.get("reused_search_tokens"):
             lines.append(
-                f"  Из них поиск по исходному журналу — {trial['reused_search_tokens']}. "
+                f"  {trial.get('search_source') or 'Поиск из исходного отчёта'} — {trial['reused_search_tokens']}. "
                 f"Новые вызовы анализа — {count(trial['charged_tokens'])}."
             )
         for loss in trial.get("losses", []):

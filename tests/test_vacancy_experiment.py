@@ -385,6 +385,73 @@ class VacancyExperiment(unittest.TestCase):
         self.assertIn("Новые вызовы анализа — 40", prompt)
         self.assertIn("AtomicDraft · запросов 2, с данными о расходе 2, учтено 40", prompt)
 
+    def test_one_round_reuses_only_the_first_graded_pool_and_keeps_its_cost(self):
+        original = {
+            **self.base, "id": "two", "search_attempts": 2,
+            "facts": {**self.base["facts"], "F2": "Second round only"}, "ranked": [["F1", "F2"]],
+        }
+        vacancies.persist_report(original)
+        activity.begin("two", "Developer", kind="vacancy")
+
+        def emit(message, **details):
+            activity.emit("two", "Test", message, details=details)
+
+        def request(schema):
+            emit("Запрашиваем модель", схема=schema)
+            emit("Расход токенов", входные_токены=18, выходные_токены=2)
+
+        emit("Зафиксирована версия фактов", версия="fixed")
+        emit("Подготовлены запросы по требованиям", запросы=[{"index": 1, "query": "Python"}])
+        emit("Qdrant и граф вернули кандидатов", раунд=1, результаты=[
+            {"запрос": "Python", "vector": ["F1"], "graph": {"F1": ["Python"]}, "fused": ["F1"]},
+        ])
+        request("RetrievalGrades")
+        emit("Проверена релевантность выдачи", раунд=1, факты_по_требованиям=[["F1"]])
+        request("QueryRewrite")
+        request("RetrievalGrades")
+        emit("Проверена релевантность выдачи", раунд=2, факты_по_требованиям=[["F1", "F2"]])
+        request("AtomicDraft")
+        request("Audit")
+        activity.emit("two", "Test", "Done", "done")
+
+        self.invoke.side_effect = [
+            response for choice in ("single_search", "direct_proof", "no_repetition", "brief_reasons")
+            for i, response in enumerate(attempt(choice)) if i != 1
+        ]
+        response = self.client.post("/vacancies/two/experiment", follow_redirects=False)
+        key = response.headers["location"].split("/")[-1]
+        result = vacancies.get(key)
+        summary = result["experiment"]
+        self.assertEqual(summary["best_round"], 1, summary)
+        self.assertEqual(summary["best_search_tokens"], 20)
+        self.assertEqual(summary["used"], 320)
+        self.assertEqual(self.invoke.await_count, 16)
+        self.search.assert_not_awaited()
+        self.assertEqual(result["search_attempts"], 1)
+        self.assertEqual(result["retrieval"][0]["graph"], {"F1": ["Python"]})
+        self.assertEqual(result["ranked"], [["F1"]])
+        self.assertEqual(vacancies.get("two")["ranked"], [["F1", "F2"]])
+        for n, trial in enumerate(summary["trials"]):
+            self.assertEqual((trial["charged_tokens"], trial["tokens"], trial["reused_search_tokens"]), (40, 60, 20))
+            payload = json.loads(self.invoke.await_args_list[n * 4 + 1].args[0][1][1])
+            self.assertEqual(payload["facts"], self.base["facts"])
+        prompt = self.client.get(f"/vacancies/{key}/improvement").text
+        self.assertIn("Поиск — 60 → 20", prompt)
+        self.assertIn("Автор и ревьюер без повторов — 40 → 40", prompt)
+        self.assertIn("Поиск из попытки №1", prompt)
+        self.assertIn("Первый раунд исходного поиска", self.client.get(f"/vacancies/{key}").text)
+
+        events = vacancies.load_run_events("two")
+        for overrides in ({"fact_snapshot": "other"}, {"search_queries": ["Other"]}, {"facts": {"F2": "Else"}}):
+            self.assertEqual(vacancy_experiment.first_round({**original, **overrides}, events), ({}, 0))
+        unmetered = [e for e in events if e["message"] != "Расход токенов"]
+        self.assertEqual(vacancy_experiment.first_round(original, unmetered), ({}, 0))
+        # A rejected one-round trial must not replace the full pool.
+        saved, cost, _ = vacancy_experiment.reusable_search(
+            original, original, {"changes": [], "baseline_search_tokens": 60}, "letter", events,
+        )
+        self.assertEqual((saved["ranked"], cost), (original["ranked"], 60))
+
     def test_adjacent_experience_does_not_prove_specific_actions(self):
         checks = ["Extend Java / Spring endpoints", "Work with designers",
                   "design handover to production", "client-facing flows", "React"]
