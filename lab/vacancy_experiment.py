@@ -64,7 +64,14 @@ def analysis_cost(calls, reused=0):
     return total, search, total - repeated
 
 
-def logged_cost(events, reused=0):
+def first_stage_costs(calls):
+    """First writer and first audit only. Retries remain in the full analysis cost."""
+    writer = next((n for schema, n in calls if schema in {"AtomicDraft", "Draft"}), None)
+    review = next((n for schema, n in calls if schema == "Audit"), None)
+    return {"writer": writer, "review": review} if writer and review else None
+
+
+def logged_calls(events):
     calls = []
     stage = None
     for event in events:
@@ -82,8 +89,18 @@ def logged_cost(events, reused=0):
                 return None
             calls.append((stage, inputs + outputs))
             stage = None
+    return calls if stage is None else None
+
+
+def measured_cost(calls, reused=0):
+    if not calls:
+        return None
     cost = analysis_cost(calls, reused)
-    return cost if stage is None and cost[0] > reused else None
+    return cost if cost[0] > reused else None
+
+
+def logged_cost(events, reused=0):
+    return measured_cost(logged_calls(events), reused)
 
 
 def baseline_usage(report, events):
@@ -102,12 +119,14 @@ def saves_tokens(before, after):
 
 def restore_costs(summary, baseline_events, events):
     """Annotate older reports without changing the saved winner or decisions."""
-    baseline = logged_cost(baseline_events)
+    original = logged_calls(baseline_events)
+    baseline = measured_cost(original)
     if not baseline or baseline[0] != summary["baseline_tokens"]:
         return
+    summary["baseline_stages"] = first_stage_costs(original)
     summary["baseline_first_pass"] = baseline[2]
     summary["baseline_search_tokens"] = baseline[1]
-    summary["best_search_tokens"] = baseline[1] if not summary["best_round"] else None
+    summary.setdefault("best_search_tokens", baseline[1] if not summary["best_round"] else None)
     passes = {0: baseline[2]}
     trials = {trial["number"]: trial for trial in summary["trials"]}
     start = 0
@@ -119,17 +138,19 @@ def restore_costs(summary, baseline_events, events):
         batch, start = events[start:pos], pos + 1
         if not trial:
             continue
-        cost = logged_cost(batch, trial.get("reused_search_tokens", 0))
+        calls = logged_calls(batch)
+        cost = measured_cost(calls, trial.get("reused_search_tokens", 0))
         if cost and cost[0] == trial["tokens"]:
             trial["first_pass_tokens"] = passes[trial["number"]] = cost[2]
             trial["search_tokens"] = cost[1]
+            trial["stages"] = first_stage_costs(calls)
             if trial["number"] == summary["best_round"]:
                 summary["best_search_tokens"] = cost[1]
             parent = passes.get(trial["parent"])
             if (trial["accepted"] and trial["reason"].startswith("При равном качестве сэкономлено")
                     and parent and not saves_tokens(parent, cost[2])):
                 trial["cost_warning"] = "На первом проходе экономия 5% не подтверждена."
-    summary["best_first_pass"] = passes.get(summary["best_round"])
+    summary["best_first_pass"] = passes.get(summary["best_round"], summary.get("best_first_pass"))
 
 
 def first_round(original, events):
@@ -343,11 +364,12 @@ async def propose(best, summary, available):
 
 
 def initial_summary(original, events, limit, budget):
-    cost = None if original.get("resume_review") else logged_cost(events)
-    baseline, search, first = cost or (None, None, None)
+    calls = None if original.get("resume_review") else logged_calls(events)
+    baseline, search, first = measured_cost(calls) or (None, None, None)
     return {
         "limit": limit, "budget": budget.limit, "baseline_tokens": baseline,
         "baseline_search_tokens": search, "best_search_tokens": search,
+        "baseline_stages": first_stage_costs(calls) if baseline else None,
         "baseline_first_pass": first, "best_first_pass": first,
         "baseline_issues": len(original["issues"]), "best_tokens": baseline, "best_round": 0,
         "trials": [], "changes": list(flow.settings_for_run(original)),
@@ -403,7 +425,8 @@ async def run(original, events, limit, budget, *, checkpoint=None):
             # Compare full analysis costs. Only new calls count towards the actual budget.
             charged = budget.used - started if budget.lost_requests == lost_before else None
             tokens = charged + reused if charged is not None else None
-            measured, search, first = analysis_cost(budget.calls[call_start:], reused)
+            calls = budget.calls[call_start:]
+            measured, search, first = analysis_cost(calls, reused)
             if measured != tokens:
                 first = search = None
             if original.get("eval_result"):
@@ -421,6 +444,7 @@ async def run(original, events, limit, budget, *, checkpoint=None):
                 "number": number, "choice": proposal.choice, "label": label, "hypothesis": proposal.reason,
                 "charged_tokens": charged, "reused_search_tokens": reused, "first_pass_tokens": first,
                 "search_tokens": search, "search_source": source if frozen else "",
+                "stages": first_stage_costs(calls) if first is not None else None,
                 "tokens": tokens, "issues": len(state["issues"]), "accepted": accepted,
                 "reason": reason, "parent": summary["best_round"], "losses": losses,
             }

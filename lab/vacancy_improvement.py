@@ -384,12 +384,13 @@ def loss_lines(loss, criteria):
 
 def accepted_costs(summary):
     """Compare each accepted trial to the actual parent, independent of rejected siblings."""
-    costs = {0: (summary["baseline_tokens"], summary.get("baseline_first_pass"))}
+    costs = {0: (summary["baseline_tokens"], summary.get("baseline_first_pass"), summary.get("baseline_stages"))}
     lines = []
     for trial in summary["trials"]:
         total, first = trial["tokens"], trial.get("first_pass_tokens")
-        costs[trial["number"]] = total, first
-        before, initial = costs.get(trial["parent"], (None, None))
+        stages = trial.get("stages")
+        costs[trial["number"]] = total, first, stages
+        before, initial, previous = costs.get(trial["parent"], (None, None, None))
         if not trial["accepted"] or not before or total is None:
             continue
         change = total - before
@@ -397,6 +398,9 @@ def accepted_costs(summary):
                 f"анализ {change:+d} токенов ({change / before:+.2%})")
         if first is not None and initial is not None:
             line += f", первый проход {first - initial:+d}, повторы {change - (first - initial):+d}"
+        if stages and previous:
+            line += (f", автор {stages['writer'] - previous['writer']:+d}"
+                     f", ревьюер {stages['review'] - previous['review']:+d}")
         lines.append(line + ".")
     if not lines:
         return []

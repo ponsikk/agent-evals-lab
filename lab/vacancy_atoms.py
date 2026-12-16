@@ -145,7 +145,46 @@ def missing_context_action(check, evidence, criterion):
     return False
 
 
+# A named tool is evidence of a skill. A stack inventory cannot establish
+# what was delivered with that tool. Preserve lines containing actual work.
+STACK_PREFIX = re.compile(
+    r"^(?:(?:tech(?:nology)?\s+)?stack|tools|technologies|backend|frontend|стек|инструменты|технологии)\s*:", re.I,
+)
+DELIVERY = re.compile(
+    r"\b(?:build|building|built|develop(?:ed|ing)?|deploy(?:ed|ing)?|implement(?:ed|ing)?|"
+    r"integrat(?:e|ed|ing)|creat(?:e|ed|ing)|design(?:ed|ing)|maintain(?:ed|ing)?|"
+    r"generat(?:e|ed|ing)|automat(?:e|ed|ing)|deliver(?:ed|ing)?|migrat(?:e|ed|ing)|"
+    r"разработ(?:ал[аи]?|ать)|разрабатыва\w*|внедр\w*|реализова\w*|созда\w*|"
+    r"проектирова\w*|спроектирова\w*|интегрир\w*|разверну\w*|автоматизир\w*)\b", re.I,
+)
+
+
+def stack_only(evidence):
+    body = re.sub(r"^[^\n]+ · [^\n]+ \([^)]+\) — ", "", evidence.strip(), count=1)
+    if DELIVERY.search(body):
+        return False
+    if STACK_PREFIX.match(body):
+        # A single imported line may contain several labelled inventories.
+        sections = re.split(r"(?<=[.!?])\s+|\n+", body)
+        return all(re.match(r"^[^:]{1,40}:", part) and "," in part
+                   and all(len(item.split()) <= 5 for item in re.split(r"[,;:]", part))
+                   for part in sections)
+    # Avoid treating a practice such as "Code review" as a tools inventory.
+    return "," in body and bool(technology_list(body))
+
+
+def claims_delivery(text):
+    """Avoid turning an expression of interest into a past accomplishment."""
+    for verb in DELIVERY.finditer(text):
+        if not re.search(r"(?:would (?:like|love) to|want to|hope to|eager to|готов[аы]?|хочу|хотел[аи]? бы)\s+$",
+                         text[:verb.start()], re.I):
+            return True
+    return False
+
+
 def missing_action_source(check, evidence, criterion=""):
+    if claims_delivery(check) and stack_only(evidence):
+        return True
     if missing_context_action(check, evidence, criterion):
         return True
     usage = ENGLISH_USE.search(criterion)
@@ -175,6 +214,7 @@ class AtomicDraft(BaseModel):
     matches: list[AtomicMatch]
     resume: str = Field(min_length=1)
     letter: str = Field(min_length=1)
+    letter_fact: str = ""
 
 
 def split_cloud_stack(quote):

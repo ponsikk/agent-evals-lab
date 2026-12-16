@@ -23,7 +23,9 @@ from .vacancy_agentic_search import (
     MAX_SEARCH_ATTEMPTS, SEARCH_BATCH_SIZE, SEARCH_OUTPUT_LIMIT, QueryRewrite, RetrievalGrades, RetrievalQuery,
     merge_paths, split_query,
 )
-from .vacancy_atoms import AtomicDraft, SubCheck, missing_action_source, normalize_checks, planned_checks
+from .vacancy_atoms import (
+    AtomicDraft, SubCheck, claims_delivery, missing_action_source, normalize_checks, planned_checks, stack_only,
+)
 from .vacancy_graph import PRACTICES, entities, explicit_practice, practice_sources
 from .vacancy_requirements import (
     API_DESIGN, API_DESIGN_ACTION, CONTEXT_CATEGORIES, Category, Priority, Requirement,
@@ -48,7 +50,8 @@ CONNECTION_RETRY_DELAYS = (2, 5)
 
 EVIDENCE_RULES = (
     "Описывай только действия и результаты, прямо подтверждённые фактами. "
-    "Название инструмента само по себе не подтверждает способ его применения. "
+    "Источник действия в письме — одна строка из facts с ID letter_fact. "
+    "Перечень инструментов подтверждает только стек. Если описания работы нет, ограничься навыками. "
     "Бизнес-логика не доказывает расширение API. Интерфейс не доказывает работу с дизайнерами, "
     "внешними клиентами или выпуск в production. Соблюдай это и в письме, и в резюме. "
     "Проверяй действия по прямым свидетельствам на обоих языках. Руководство разработкой "
@@ -90,6 +93,7 @@ class Draft(BaseModel):
     matches: list[Match]
     resume: str = Field(min_length=1)
     letter: str = Field(min_length=1)
+    letter_fact: str = ""
 
 
 class State(TypedDict, total=False):
@@ -725,13 +729,20 @@ def atomic_results(state, draft):
                                    else "The resume explicitly lists this activity.")
                     relinked = True
                     continue
-                rejected.append({"check": atom.check, "fact_id": atom.fact_id})
+                source_id = atom.fact_id
+                rejected.append({"check": atom.check, "fact_id": source_id})
                 atom.status = "needs_clarification"
                 atom.fact_id = None
                 atom.reason = (
                     "В указанной строке нет прямого подтверждения этой части требования."
                     if state["language"] == "ru" else "The cited line does not directly support this requirement."
                 )
+                if stack_only(evidence[source_id]):
+                    atom.reason = (
+                        f"{source_id} перечисляет технологии. Выполнение задачи требует отдельного подтверждения."
+                        if state["language"] == "ru" else
+                        f"{source_id} lists tools. It does not establish that the task was performed."
+                    )
         if rejected:
             trace.emit("Python", "Сняты косвенные подтверждения", требование=item.index, проверки=rejected)
         confirmed = [check.fact_id for check in checks if check.status == "confirmed"]
@@ -762,7 +773,9 @@ def atomic_results(state, draft):
             )
             match = match.model_copy(update={"proposal": "", "proposal_fact": ""})
         matches.append(match)
-    return limit_proposals(state, Draft(matches=matches, resume=draft.resume, letter=draft.letter))
+    return limit_proposals(state, Draft(
+        matches=matches, resume=draft.resume, letter=draft.letter, letter_fact=draft.letter_fact.strip(),
+    ))
 
 
 # Only these predefined, additive instructions can be selected by the optimizer.
@@ -906,6 +919,21 @@ def review_match(match, compact):
     }
 
 
+def letter_issue(draft, evidence):
+    """Old reports predate letter_fact. Only require it for new claims of delivery."""
+    if "letter_fact" not in draft:
+        return None
+    source = (draft.get("letter_fact") or "").strip()
+    if source and source not in evidence:
+        return "Письмо ссылается на недоступную строку резюме. Выбери источник из facts."
+    letter = draft["letter"]
+    if not source and claims_delivery(letter):
+        return "Для действия в письме укажи letter_fact с описанием работы или убери утверждение."
+    if source and missing_action_source(letter, evidence[source]):
+        return f"В {source} нет подтверждения действия из письма. Перепиши по исходной строке."
+    return None
+
+
 async def audit(s):
     matches = s["draft"]["matches"]
     issues = []
@@ -918,6 +946,8 @@ async def audit(s):
         f"Недействительная ссылка на опыт для требования {index}."
         for index in invalid_evidence_matches(s)
     )
+    if s["mode"] == "live" and (problem := letter_issue(s["draft"], available_evidence(s))):
+        issues.append(problem)
     trace.emit("Python", "Проверены оценки и ссылки на факты", замечания=issues.copy())
     decision = {"review_failed": False}
     if s["mode"] == "live":
@@ -932,7 +962,8 @@ async def audit(s):
                 "REVIEWER",
                 Audit,
                 EVIDENCE_RULES
-                + "Сверь оценки, включая атомы sub_checks, объяснения, правки и письмо с фактами, ролью и периодом. "
+                + "Сверь оценки, атомы, объяснения, правки и письмо с фактами, ролью и периодом. "
+                "Убедись, что именно letter_fact подтверждает действие из письма. "
                 "Верни список issues с issue_type и comment. Пропускай подтверждённые высказывания. "
                 "Для unsupported_claim назови конкретно, какая часть цитаты не доказана. "
                 "Подтверждение вроде «This is supported» допустимо только как editorial_note. "
