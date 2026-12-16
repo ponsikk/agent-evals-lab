@@ -102,7 +102,52 @@ ENGLISH_USE = re.compile(r"\b(?:английск\w*\s+для|english\s+for)\b", 
 ENGLISH = re.compile(r"\b(?:английск\w*|english)\b", re.I)
 
 
+# Splitting "Document X and Y" into atoms can leave Y without its governing
+# verb. Only inherit the action for known objects in the same clause.
+DOCUMENT = re.compile(r"^(?:document|record|документир\w*|фиксир\w*|записыва\w*)\s+", re.I)
+EXPLAIN = re.compile(
+    r"^(?:clearly |ясно )?(?:explain|narrate|communicate|объясн\w*|обоснов\w*)\s+", re.I,
+)
+DOCUMENTED = re.compile(
+    r"\b(?:document(?:ed|ing|ation|s)?|record(?:ed|ing|s)?|logged|wrote|written|report(?:s|ed|ing)?|notes?|"
+    r"документир\w*|задокументир\w*|фиксир\w*|зафиксир\w*|запис\w*|описал\w*|отч[её]т\w*|заметк\w*)\b", re.I,
+)
+EXPLAINED = re.compile(
+    r"\b(?:explain\w*|narrat\w*|presented|communicat\w*|articulat\w*|justif\w*|"
+    r"объясн\w*|обоснов\w*|рассказ\w*|рассказыв\w*|представил\w*|презентов\w*)\b", re.I,
+)
+OBSERVATIONS = re.compile(r"\b(?:observations?|findings?|наблюдени\w*|вывод\w*)\b", re.I)
+REASONING = re.compile(r"\b(?:reasoning|rationale|обосновани\w*|аргументаци\w*|ход мысл\w*)\b", re.I)
+CONTEXT_ACTIONS = (
+    (DOCUMENT, OBSERVATIONS, DOCUMENTED, re.compile(r"\b(?:результат\w*|results?)\b", re.I)),
+    (EXPLAIN, REASONING, EXPLAINED, re.compile(r"\b(?:trade[- ]?offs?|why|почему|выбор\w*|обоснова(?:л\w*|н\w*)|justified)\b", re.I)),
+)
+
+
+def missing_context_action(check, evidence, criterion):
+    for verb, subject, action, equivalent in CONTEXT_ACTIONS:
+        if not subject.search(check):
+            continue
+        clause = criterion.strip() or check.strip()
+        if not verb.match(clause):
+            continue
+        governed = re.split(r"[.;!?]|\s+(?:to|для|чтобы)\s+", clause, maxsplit=1, flags=re.I)[0]
+        if not subject.search(governed) or ALTERNATIVE.search(governed):
+            continue
+        # "I integrated a system" cannot establish that the author wrote
+        # observations or explained a decision. Never grant a positive here.
+        for part in re.split(r"(?<=[.!?;])\s+|\n", evidence):
+            act = action.search(part)
+            obj = subject.search(part) or equivalent.search(part)
+            if act and obj and not NON_AFFIRMATIVE.search(part[:max(act.end(), obj.end())]):
+                return False
+        return True
+    return False
+
+
 def missing_action_source(check, evidence, criterion=""):
+    if missing_context_action(check, evidence, criterion):
+        return True
     usage = ENGLISH_USE.search(criterion)
     if usage and check.casefold() in criterion[usage.end():].casefold() and not ENGLISH.search(evidence):
         return True

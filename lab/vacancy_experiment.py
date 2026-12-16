@@ -274,11 +274,13 @@ async def compare(best, candidate, before, after, *, losses, first_before, first
     disputed = []
     for number, loss in enumerate(losses, 1):
         ids = loss["fact_ids"] + loss["other_ids"]
-        if not loss["fact_ids"] or any(key not in best["facts"] for key in ids):
+        if (not 1 <= loss["index"] <= len(best["criteria"]) or not loss["fact_ids"]
+                or any(key not in best["facts"] for key in ids)):
             return False, "Не удалось проверить исходные доказательства."
         evidence.update({key: best["facts"][key] for key in ids})
         disputed.append({
             "change_id": number, "index": loss["index"], "check": loss["check"],
+            "criterion": best["criteria"][loss["index"] - 1],
             "prior_ids": loss["fact_ids"], "other_ids": loss["other_ids"],
             "current_status": loss["before"], "candidate_status": loss["after"],
         })
@@ -291,7 +293,9 @@ async def compare(best, candidate, before, after, *, losses, first_before, first
         "Удаление выдуманного опыта допустимо. Длину саму по себе не оценивай. Объясни кратко по-русски."
         + (" Для каждого спорного подтверждения из disputed верни один evidence_reviews с его change_id. "
            "В disputed утверждение сделал current, candidate снял его. Не приписывай его candidate. "
-           "Проверь само действие по цитатам prior_ids, other_ids и остальным фактам. "
+           "Восстанови действие из полного criterion, даже если check содержит только объект. "
+           "Выполнение работы не доказывает её документирование или объяснение. "
+           "Проверь действие по prior_ids, other_ids и остальным фактам, без догадок из explanation. "
            "supported — найдено прямое подтверждение хотя бы одним фактом, unsupported — прежний вывод "
            "был домыслом и прямых доказательств нет, uncertain — есть сомнение. Обоснуй со ссылкой на ID. "
            "Руководство само по себе не доказывает код-ревью, разработка сама по себе не доказывает отладку."

@@ -174,6 +174,7 @@ def diagnose(report, events=()):
         # The series journal contains retrieval rounds from multiple independent variants.
         events = ()
     matches = {match["index"]: match for match in report["draft"]["matches"]}
+    criteria = report.get("criteria", [])
     source_errors = []
     for index, match in matches.items():
         if not match.get("proposal", "").strip() or (match["status"] != "gap" and proposal_source(match)):
@@ -190,7 +191,8 @@ def diagnose(report, events=()):
         f"Требование {index}. «{atom['check']}» — в {atom['fact_id']} нет прямого подтверждения действия."
         for index, match in matches.items() for atom in match.get("sub_checks", [])
         if atom.get("status") == "confirmed" and atom.get("fact_id") in facts
-        and missing_action_source(atom["check"], facts[atom["fact_id"]])
+        and missing_action_source(atom["check"], facts[atom["fact_id"]],
+                                  criteria[index - 1] if 1 <= index <= len(criteria) else "")
     ]
     unresolved_revision = []
     repeats = Counter()
@@ -380,6 +382,28 @@ def loss_lines(loss, criteria):
     return lines
 
 
+def accepted_costs(summary):
+    """Compare each accepted trial to the actual parent, independent of rejected siblings."""
+    costs = {0: (summary["baseline_tokens"], summary.get("baseline_first_pass"))}
+    lines = []
+    for trial in summary["trials"]:
+        total, first = trial["tokens"], trial.get("first_pass_tokens")
+        costs[trial["number"]] = total, first
+        before, initial = costs.get(trial["parent"], (None, None))
+        if not trial["accepted"] or not before or total is None:
+            continue
+        change = total - before
+        line = (f"- №{trial['number']} от №{trial['parent']} · {trial['choice']} · "
+                f"анализ {change:+d} токенов ({change / before:+.2%})")
+        if first is not None and initial is not None:
+            line += f", первый проход {first - initial:+d}, повторы {change - (first - initial):+d}"
+        lines.append(line + ".")
+    if not lines:
+        return []
+    return ["", "### Изменение расхода относительно предыдущего принятого варианта", "",
+            *lines, "", "Каждая разница получена на одной вакансии. Устойчивость требует отдельной проверки."]
+
+
 def experiment_prompt(summary, criteria):
     def count(value):
         return str(value) if value is not None else "нет измерения"
@@ -410,6 +434,7 @@ def experiment_prompt(summary, criteria):
             f"Поиск — {search_before} → {search_after} токенов.",
             f"Автор и ревьюер без повторов — {initial - search_before} → {winner - search_after} токенов.",
         ])
+    lines.extend(accepted_costs(summary))
     lines.extend(["", "### Проверенные гипотезы", ""])
     for trial in summary["trials"]:
         verdict = "принято" if trial["accepted"] else "отклонено"
